@@ -28,13 +28,11 @@ import { saveRecord, getNextPreviousHash, getEntriesByPatient, getAllRecords } f
 import { computeDeterministicEventId, nextHLCTimestamp } from '../lib/hlc';
 import { formatTimeHHMM, buildFHIRMedicationAdministration } from '../lib/fhir';
 import {
-  preloadWhisper,
-  unsubscribeWhisperProgress,
+  checkMedAsrReady,
   startRecording,
   stopAndTranscribe,
   cancelRecording,
-  isWhisperReady,
-} from '../lib/whisperStt';
+} from '../lib/medasrStt';
 import { DraftClinicalNoteCard } from './DraftClinicalNoteCard';
 
 const QUICK_TEMPLATES = [
@@ -88,8 +86,6 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
   const [inputText, setInputText] = useState('');
   const [isListening, setIsListening] = useState(false);
   const [isTranscribing, setIsTranscribing] = useState(false);
-  const [whisperProgress, setWhisperProgress] = useState<number | null>(null);
-  const [whisperReady, setWhisperReady] = useState(() => isWhisperReady());
   const [speechError, setSpeechError] = useState<string | null>(null);
   const [isProcessingAI, setIsProcessingAI] = useState(false);
   const [clockNow, setClockNow] = useState(() => new Date());
@@ -125,30 +121,9 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
     initNERPipeline().catch(() => undefined);
   }, []);
 
-  // Quietly preload and cache offline Whisper ONNX model on mount
+  // Ensure any active microphone stream is released on unmount
   useEffect(() => {
-    const handleProgress = (pct: number) => {
-      if (pct >= 100) {
-        setWhisperProgress(null);
-        setWhisperReady(true);
-      } else {
-        setWhisperReady(false);
-        setWhisperProgress(pct);
-      }
-    };
-
-    preloadWhisper(handleProgress)
-      .then(() => {
-        setWhisperProgress(null);
-        setWhisperReady(true);
-      })
-      .catch((err) => {
-        console.warn('Whisper background preload note:', err);
-        setWhisperProgress(null);
-      });
-
     return () => {
-      unsubscribeWhisperProgress(handleProgress);
       cancelRecording();
     };
   }, []);
@@ -157,20 +132,14 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
     if (isTranscribing) return;
 
     if (!isListening) {
-      // Trigger preload quietly if download hasn't finished yet
-      if (!whisperReady) {
-        preloadWhisper((pct) => {
-          if (pct >= 100) {
-            setWhisperProgress(null);
-            setWhisperReady(true);
-          } else {
-            setWhisperProgress(pct);
-          }
-        }).catch(() => undefined);
-      }
-
       setSpeechError(null);
       try {
+        const ready = await checkMedAsrReady();
+        if (!ready) {
+          throw new Error(
+            'Local MedASR service is not ready at 127.0.0.1:8765 — start the Windows MedASR server or type your note instead'
+          );
+        }
         await startRecording();
         setIsListening(true);
       } catch (err) {
@@ -188,8 +157,9 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
       setSpeechError(null);
 
       try {
-        const { text, latencyMs, durationSec } = await stopAndTranscribe();
-        console.info('[F2R Whisper STT]', {
+        const { text, latencyMs, durationSec, model } = await stopAndTranscribe();
+        console.info('[F2R MedASR STT]', {
+          model,
           latencyMs,
           durationSec,
           transcript: text,
@@ -201,7 +171,7 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
           setSpeechError('No audio detected — check microphone input');
         }
       } catch (err) {
-        console.warn('Whisper transcription error:', err);
+        console.warn('MedASR transcription error:', err);
         const message =
           err instanceof Error && err.message
             ? err.message
@@ -634,8 +604,6 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
                         <span className="text-rose-700 font-bold">Listening... Tap to stop</span>
                       ) : isTranscribing ? (
                         <span className="text-teal-700 font-semibold">Transcribing locally...</span>
-                      ) : whisperProgress !== null && !whisperReady ? (
-                        <span className="text-teal-700">Initializing voice ({whisperProgress}%)...</span>
                       ) : (
                         'Tap to Speak'
                       )}
