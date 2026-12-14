@@ -33,8 +33,11 @@ export type MedReason =
 
 export interface ExtractedRecord {
   drug: string | null;
+  brandSpoken?: string;
+  drugCode?: string;
   dose: number | null;
   unit: MedUnit | null;
+  doseFromBrand?: boolean;
   route: MedRoute | null;
   reason: MedReason | null;
   administeredAt: string; // ISO 8601
@@ -44,6 +47,7 @@ export interface ExtractedRecord {
   isProcedure?: boolean;
   procedureName?: string | null;
   additionalDetails?: string;
+  negatedAlerts?: string[];
   extractedFields: {
     drug: boolean;
     dose: boolean;
@@ -101,6 +105,8 @@ export interface ConfirmedRecord {
   unitInfo?: string;
   intervention?: string;
   drug: string;
+  brandSpoken?: string;
+  drugCode?: string;
   dose: number;
   unit: MedUnit;
   route: MedRoute;

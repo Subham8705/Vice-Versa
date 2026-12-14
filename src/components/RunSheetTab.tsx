@@ -9,7 +9,7 @@ import {
   CheckCircle2,
 } from 'lucide-react';
 import type { ConfirmedRecord, PatientEncounter } from '../lib/types';
-import { exportFHIRJson, formatRunSheetSummary, formatTimeHHMM } from '../lib/fhir';
+import { exportFHIRJson, formatInterventionDisplay, formatRunSheetSummary, formatTimeHHMM } from '../lib/fhir';
 import { clearAllRecords, clearPatientRecords } from '../lib/db';
 
 interface RunSheetTabProps {
@@ -176,7 +176,7 @@ export const RunSheetTab: React.FC<RunSheetTabProps> = ({
                       </div>
 
                       <h3 className="font-display text-base sm:text-lg font-bold text-slate-900 tracking-tight">
-                        {rec.isProcedure ? (rec.procedureName || rec.drug) : rec.drug}
+                        {formatInterventionDisplay(rec)}
                       </h3>
 
                       {rec.isProcedure ? (

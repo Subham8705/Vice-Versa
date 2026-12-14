@@ -1,4 +1,8 @@
 import type { ExtractedRecord, MedReason, MedRoute, MedUnit } from './types';
+import {
+  extractNegatedAndAllergyDrugs,
+  matchIndianDrugDictionary,
+} from '../data/indianDrugDictionary';
 
 // Lexicon dictionaries
 export interface DrugLexiconEntry {
@@ -102,6 +106,10 @@ const SPOKEN_NUMBERS: Record<string, number> = {
 };
 
 export function normalizeDrugName(text: string): string | null {
+  const brandMatch = matchIndianDrugDictionary(text);
+  if (brandMatch) {
+    return brandMatch.entry.generic;
+  }
   const lower = text.toLowerCase();
   for (const entry of DRUG_LEXICON) {
     for (const alias of entry.aliases) {
@@ -240,7 +248,11 @@ export function inferProcedureReason(procedureName: string | null): MedReason | 
  */
 export function extractNote(text: string, referenceTime: Date = new Date()): ExtractedRecord {
   const normalized = text.trim();
-  const lower = normalized.toLowerCase();
+
+  // 0. Guardrail: Quarantine negated / allergic / stopped drugs first so they are never logged as given
+  const { cleanedText, negatedAlerts } = extractNegatedAndAllergyDrugs(normalized);
+  const activeClause = cleanedText.trim();
+  const lower = activeClause.toLowerCase();
 
   // 1. Extract Time first to prevent numbers in time (e.g. "at 1:44", "5 minutes ago")
   // from being confused with medication doses.
@@ -292,18 +304,28 @@ export function extractNote(text: string, referenceTime: Date = new Date()): Ext
     }
   }
 
-  // 2. Extract Drug
-  const drug = normalizeDrugName(lower);
+  // 2. Extract Drug via Indian Drug Dictionary + fuzzy matcher (with generic/code/brand metadata)
+  const dictMatch = matchIndianDrugDictionary(activeClause);
+  const drug = dictMatch ? dictMatch.entry.generic : null;
+  const brandSpoken = dictMatch?.brandSpoken;
+  const drugCode = dictMatch?.entry.drugCode;
 
-  // 3. Extract Route
+  // Mask brand numbers (e.g. "650" in "Dolo 650", "50" in "D50", "40" in "Pan 40") before explicit dose regex
+  if (dictMatch && dictMatch.matchedSurfaceText) {
+    const escapedSurface = dictMatch.matchedSurfaceText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    textForDose = textForDose.replace(new RegExp(escapedSurface, 'gi'), ' ');
+  }
+
+  // 3. Extract Route (strictly from active clause; never assume route)
   const route = normalizeRouteSpan(lower);
 
   // 4. Extract Reason
   let reason = normalizeReasonSpan(lower);
 
-  // 5. Extract Dose and Unit
+  // 5. Extract Dose and Unit (never assume missing dose; only use brand-encoded strength if explicit in brand like Dolo 650)
   let dose: number | null = null;
   let unit: MedUnit | null = null;
+  let doseFromBrand = false;
 
   const doseSearchText = textForDose
     .replace(/\bzero\s*point\s*five\b/gi, '0.5')
@@ -332,13 +354,23 @@ export function extractNote(text: string, referenceTime: Date = new Date()): Ext
     }
   }
 
+  // Populate explicit brand-encoded fixed strength (e.g. "Dolo 650", "Pan 40", "Ecosprin 75", "Augmentin 625")
+  // ONLY when no separate explicit dose/unit was spoken. Leave blank for variable-strength brands ("Crocin", "Paracetamol").
+  if (dose === null && unit === null && dictMatch?.fixedStrength) {
+    dose = dictMatch.fixedStrength.value;
+    unit = dictMatch.fixedStrength.unit;
+    doseFromBrand = true;
+  }
+
   // 6. Check for Procedures (CPR, Defibrillation, Tourniquet, etc.)
   const detectedProcedure = normalizeProcedureName(lower);
 
-  const hasText = normalized.length > 0;
-  // Switch into Procedure Mode if a clinical procedure is matched (when no medication is specified) or no drug is extracted
-  const isProcedure = Boolean(!drug && (detectedProcedure || hasText));
-  const procedureName = isProcedure ? detectedProcedure || normalized : null;
+  const hasActiveText = activeClause.length > 0;
+  // Do NOT treat allergy/denied-only notes as an administered procedure
+  const isProcedure = Boolean(
+    !drug && (detectedProcedure || (hasActiveText && negatedAlerts.length === 0))
+  );
+  const procedureName = isProcedure ? detectedProcedure || activeClause : null;
 
   // Leave Dose/Route blank for non-drug procedures unless an explicit quantified intervention unit (e.g. 200 J, 15 L/min) is stated
   if (isProcedure && !unit) {
@@ -352,8 +384,11 @@ export function extractNote(text: string, referenceTime: Date = new Date()): Ext
 
   return {
     drug,
+    brandSpoken,
+    drugCode,
     dose,
     unit,
+    doseFromBrand,
     route,
     reason,
     administeredAt,
@@ -362,6 +397,8 @@ export function extractNote(text: string, referenceTime: Date = new Date()): Ext
     timeType,
     isProcedure,
     procedureName,
+    additionalDetails: negatedAlerts.length > 0 ? negatedAlerts.join(' | ') : undefined,
+    negatedAlerts,
     extractedFields: {
       drug: drug !== null,
       dose: dose !== null,

@@ -26,7 +26,7 @@ import { checkSafety } from '../lib/safety';
 import { calculateRecordHash } from '../lib/chain';
 import { saveRecord, getNextPreviousHash, getEntriesByPatient, getAllRecords } from '../lib/db';
 import { computeDeterministicEventId, nextHLCTimestamp } from '../lib/hlc';
-import { formatTimeHHMM, buildFHIRMedicationAdministration } from '../lib/fhir';
+import { formatTimeHHMM, formatInterventionDisplay, buildFHIRMedicationAdministration } from '../lib/fhir';
 import {
   checkMedAsrReady,
   startRecording,
@@ -95,12 +95,16 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
 
   // Unified draft fields
   const [selectedTreatment, setSelectedTreatment] = useState<string>('');
+  const [brandSpoken, setBrandSpoken] = useState<string | undefined>(undefined);
+  const [drugCode, setDrugCode] = useState<string | undefined>(undefined);
   const [selectedDose, setSelectedDose] = useState<string>('');
   const [selectedUnit, setSelectedUnit] = useState<MedUnit | null>(null);
+  const [doseFromBrand, setDoseFromBrand] = useState<boolean>(false);
   const [selectedRoute, setSelectedRoute] = useState<MedRoute | null>(null);
   const [selectedReason, setSelectedReason] = useState<MedReason | null>(null);
   const [administeredTime, setAdministeredTime] = useState<string>('');
   const [additionalDetails, setAdditionalDetails] = useState<string>('');
+  const [negatedAlerts, setNegatedAlerts] = useState<string[]>([]);
 
   // Safety & override
   const [safetyWarnings, setSafetyWarnings] = useState<string[]>([]);
@@ -199,14 +203,18 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
       setExtracted(result);
       setSealedSuccess(null);
 
-      // Populate unified draft fields cleanly
-      setSelectedTreatment(result.drug || result.procedureName || text);
+      // Populate unified draft fields cleanly (preserving generic + spoken brand & zero-assumption safeguards)
+      setSelectedTreatment(result.drug || result.procedureName || '');
+      setBrandSpoken(result.brandSpoken);
+      setDrugCode(result.drugCode);
       setSelectedDose(result.dose !== null ? String(result.dose) : '');
       setSelectedUnit(result.unit);
+      setDoseFromBrand(Boolean(result.doseFromBrand));
       setSelectedRoute(result.route);
       setSelectedReason(result.reason);
       setAdministeredTime(result.administeredAt);
-      setAdditionalDetails('');
+      setAdditionalDetails(result.additionalDetails || '');
+      setNegatedAlerts(result.negatedAlerts || []);
       setSafetyAcknowledged(false);
 
       // Run safety checks scoped to current patient if treatment, dose, and unit are present
@@ -326,6 +334,8 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
         unitInfo,
         intervention: treatment,
         drug: treatment,
+        brandSpoken,
+        drugCode,
         dose: finalDose,
         unit: finalUnit,
         route: finalRoute,
@@ -386,11 +396,15 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
     setExtracted(null);
     setInputText('');
     setSelectedTreatment('');
+    setBrandSpoken(undefined);
+    setDrugCode(undefined);
     setSelectedDose('');
     setSelectedUnit(null);
+    setDoseFromBrand(false);
     setSelectedRoute(null);
     setSelectedReason(null);
     setAdditionalDetails('');
+    setNegatedAlerts([]);
     setSafetyWarnings([]);
     setSafetyAcknowledged(false);
   };
@@ -460,8 +474,8 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
                   </span>
                   <span className="font-display text-sm">
                     {sealedSuccess.isProcedure
-                      ? `Procedure: ${sealedSuccess.procedureName || sealedSuccess.drug}`
-                      : `${sealedSuccess.drug}${sealedSuccess.unit !== 'N/A' ? ` ${sealedSuccess.dose} ${sealedSuccess.unit}` : ''}${sealedSuccess.route !== 'N/A' ? ` · ${sealedSuccess.route}` : ''}`}
+                      ? `Procedure: ${formatInterventionDisplay(sealedSuccess)}`
+                      : `${formatInterventionDisplay(sealedSuccess)}${sealedSuccess.unit !== 'N/A' ? ` ${sealedSuccess.dose} ${sealedSuccess.unit}` : ''}${sealedSuccess.route !== 'N/A' ? ` · ${sealedSuccess.route}` : ''}`}
                   </span>
                 </div>
                 <div className="text-slate-600 text-xs pt-0.5 space-y-0.5">
@@ -720,18 +734,33 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
             <DraftClinicalNoteCard
               extracted={extracted}
               selectedTreatment={selectedTreatment}
+              brandSpoken={brandSpoken}
               selectedDose={selectedDose}
               selectedUnit={selectedUnit}
+              doseFromBrand={doseFromBrand}
               selectedRoute={selectedRoute}
               selectedReason={selectedReason}
               administeredTime={administeredTime}
               additionalDetails={additionalDetails}
+              negatedAlerts={negatedAlerts}
               safetyWarnings={safetyWarnings}
               safetyAcknowledged={safetyAcknowledged}
               isSealing={isSealing}
-              onChangeTreatment={setSelectedTreatment}
-              onSelectDose={setSelectedDose}
-              onSelectUnit={setSelectedUnit}
+              onChangeTreatment={(val) => {
+                setSelectedTreatment(val);
+                if (!val.trim()) {
+                  setBrandSpoken(undefined);
+                  setDrugCode(undefined);
+                }
+              }}
+              onSelectDose={(val) => {
+                setSelectedDose(val);
+                setDoseFromBrand(false);
+              }}
+              onSelectUnit={(u) => {
+                setSelectedUnit(u);
+                setDoseFromBrand(false);
+              }}
               onSelectRoute={setSelectedRoute}
               onSelectReason={setSelectedReason}
               onSetAdministeredTime={setAdministeredTime}
