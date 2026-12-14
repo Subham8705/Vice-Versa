@@ -20,6 +20,8 @@
     "gliner": "^0.0.19",
     "idb": "^8.0.4",
     "jsqr": "^1.4.0",
+    "jspdf": "^4.2.1",
+    "jspdf-autotable": "^5.0.9",
     "lucide-react": "^1.61.0",
     "qrcode": "^1.5.4",
     "react": "^19.3.1",

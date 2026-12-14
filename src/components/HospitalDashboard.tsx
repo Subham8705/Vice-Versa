@@ -4,10 +4,12 @@ import {
   Bell,
   BellOff,
   CheckCircle2,
+  ChevronDown,
   Clock,
   Copy,
   Download,
   Eye,
+  FileCheck2,
   FileText,
   MoreHorizontal,
   RefreshCw,
@@ -24,14 +26,20 @@ import type {
   ConfirmedRecord,
   AmbulanceTelemetryEvent,
   PatientClinicalProfile,
+  PatientEncounter,
   QRTokenRecord,
   UnifiedClinicalHandoverRecord,
 } from '../lib/types';
 import {
+  formatInterventionDisplay,
   formatTimeHHMMSS,
-  exportSingleFHIRJson,
   displayOrUnknown,
+  exportEhrAbdmFhirRecord,
 } from '../lib/fhir';
+import {
+  exportImistAmboPdf,
+  formatImistAmboHandoverText,
+} from '../lib/handoverReport';
 import {
   subscribeToHospitalFeed,
   subscribeToHandoverUpdates,
@@ -41,6 +49,7 @@ import {
 import {
   ensureReconciledHandoverForPatient,
   getAllHandoverRecords,
+  getAllPatients,
   getAllRecords,
   getPatientClinicalProfile,
   reconcileEntry,
@@ -57,6 +66,122 @@ import {
 } from '../lib/qrHandover';
 import { sortRecordsByHLC } from '../lib/hlc';
 import { PatientQRModal } from './PatientQRModal';
+
+interface HandoverExportMenuProps {
+  id: string;
+  records: ConfirmedRecord[];
+  patients: PatientEncounter[];
+  compact?: boolean;
+  label?: string;
+}
+
+const HandoverExportMenu: React.FC<HandoverExportMenuProps> = ({
+  id,
+  records,
+  patients,
+  compact = false,
+  label = 'Export',
+}) => {
+  const [open, setOpen] = useState(false);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    document.addEventListener('mousedown', handleOutside);
+    window.addEventListener('keydown', handleKey);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      window.removeEventListener('keydown', handleKey);
+    };
+  }, [open]);
+
+  const handleExportPdf = () => {
+    setOpen(false);
+    exportImistAmboPdf(records, patients, 'Trauma Bay 1');
+  };
+
+  const handleExportFhir = () => {
+    setOpen(false);
+    exportEhrAbdmFhirRecord(records, patients, 'Trauma Bay 1');
+  };
+
+  return (
+    <div ref={menuRef} className="relative inline-block">
+      <button
+        id={id}
+        type="button"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen((prev) => !prev)}
+        className={
+          compact
+            ? 'text-teal-300 hover:text-teal-200 hover:underline flex items-center gap-1 min-h-[28px] text-xs font-semibold cursor-pointer'
+            : 'px-3 py-1.5 text-xs font-semibold text-slate-200 hover:text-white bg-white/[0.06] hover:bg-white/[0.12] rounded-lg border border-white/[0.1] transition-all flex items-center gap-1.5 min-h-[34px] cursor-pointer'
+        }
+      >
+        <Download className={compact ? 'w-3 h-3' : 'w-3.5 h-3.5 text-teal-400'} />
+        <span>{label}</span>
+        <ChevronDown className={`w-3 h-3 transition-transform ${open ? 'rotate-180' : ''}`} />
+      </button>
+
+      {open && (
+        <div
+          role="menu"
+          aria-label="Export Clinical Handover Format"
+          className="absolute right-0 mt-2 w-72 bg-[#0D1422]/95 border border-white/[0.12] rounded-2xl shadow-2xl p-1.5 z-50 backdrop-blur-xl animate-in fade-in zoom-in-95 space-y-1 text-left"
+        >
+          <button
+            id={`${id}-pdf`}
+            type="button"
+            role="menuitem"
+            onClick={handleExportPdf}
+            className="w-full text-left px-3 py-2.5 rounded-xl hover:bg-teal-500/15 transition-all flex items-start gap-2.5 group cursor-pointer"
+          >
+            <div className="p-1.5 rounded-lg bg-teal-500/15 text-teal-300 border border-teal-500/30 flex-shrink-0 mt-0.5">
+              <FileText className="w-3.5 h-3.5" />
+            </div>
+            <div className="min-w-0">
+              <div className="text-xs font-bold text-slate-100 group-hover:text-teal-200">
+                Handover Report (PDF)
+              </div>
+              <div className="text-[11px] text-slate-400 leading-snug">
+                Printable IMIST-AMBO clinical form
+              </div>
+            </div>
+          </button>
+
+          <button
+            id={`${id}-fhir`}
+            type="button"
+            role="menuitem"
+            onClick={handleExportFhir}
+            className="w-full text-left px-3 py-2.5 rounded-xl hover:bg-cyan-500/15 transition-all flex items-start gap-2.5 group cursor-pointer"
+          >
+            <div className="p-1.5 rounded-lg bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 flex-shrink-0 mt-0.5">
+              <FileCheck2 className="w-3.5 h-3.5" />
+            </div>
+            <div className="min-w-0">
+              <div className="text-xs font-bold text-slate-100 group-hover:text-cyan-200">
+                EHR / ABDM Record (FHIR R4)
+              </div>
+              <div className="text-[11px] text-slate-400 leading-snug">
+                Standard format for hospital systems
+              </div>
+            </div>
+          </button>
+        </div>
+      )}
+    </div>
+  );
+};
 
 interface HospitalDashboardProps {
   onSwitchToParamedic: () => void;
@@ -84,8 +209,9 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
   const [soundEnabled, setSoundEnabled] = useState(false);
   const [showSampleMenu, setShowSampleMenu] = useState(false);
   const [records, setRecords] = useState<ConfirmedRecord[]>([]);
+  const [patients, setPatients] = useState<PatientEncounter[]>([]);
   const [showDetails, setShowDetails] = useState(false);
-  const [copiedToast, setCopiedToast] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
   const [currentTime, setCurrentTime] = useState(() => new Date());
   const [selectedRecordForDetail, setSelectedRecordForDetail] = useState<ConfirmedRecord | null>(null);
   const [handovers, setHandovers] = useState<UnifiedClinicalHandoverRecord[]>([]);
@@ -144,12 +270,14 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
 
   const refreshRecords = async () => {
     try {
-      const [data, handoverRows, tokenRows] = await Promise.all([
+      const [data, allPatients, handoverRows, tokenRows] = await Promise.all([
         getAllRecords(),
+        getAllPatients(),
         getAllHandoverRecords(),
         getAllQRTokens(),
       ]);
       setRecords(data);
+      setPatients(allPatients);
       setHandovers(handoverRows);
       setQrTokens(tokenRows);
     } catch (e) {
@@ -205,6 +333,16 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
   }, []);
 
   const activeAlertRecord = currentAlert?.record;
+
+  const exportableRecords: ConfirmedRecord[] = activeAlertRecord
+    ? records.some(
+        (r) =>
+          r.id === activeAlertRecord.id ||
+          (activeAlertRecord.eventId && r.eventId === activeAlertRecord.eventId)
+      )
+      ? records
+      : [activeAlertRecord, ...records]
+    : records;
 
   const handleAcceptAndReconcile = async () => {
     if (!currentAlert || !activeAlertRecord) return;
@@ -321,17 +459,12 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
     await refreshRecords();
   };
 
-  const handleCopySummary = async (rec: ConfirmedRecord) => {
-    const dosePart = rec.unit !== 'N/A' ? ` ${rec.dose} ${rec.unit}` : '';
-    const routePart = rec.route && rec.route !== 'N/A' ? ` ${rec.route}` : '';
-    const extraPart = rec.additionalDetails ? ` | Details: ${rec.additionalDetails}` : '';
-    const line = rec.isProcedure
-      ? `${formatTimeHHMMSS(rec.administeredAt)} - ${rec.procedureName || rec.drug} (${rec.reason}) | Note: "${rec.rawText}"${extraPart}`
-      : `${formatTimeHHMMSS(rec.administeredAt)} - ${rec.drug}${dosePart}${routePart} (${rec.reason}) | Note: "${rec.rawText}"${extraPart}`;
+  const handleCopySummary = async (targetRecords: ConfirmedRecord[], feedbackKey: string) => {
+    const summaryText = formatImistAmboHandoverText(targetRecords, patients, 'Trauma Bay 1');
     try {
-      await navigator.clipboard.writeText(line);
-      setCopiedToast(true);
-      setTimeout(() => setCopiedToast(false), 2500);
+      await navigator.clipboard.writeText(summaryText);
+      setCopiedId(feedbackKey);
+      setTimeout(() => setCopiedId((prev) => (prev === feedbackKey ? null : prev)), 2500);
     } catch {
       // ignore
     }
@@ -591,7 +724,7 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                         Intervention Performed
                       </span>
                       <div className="font-display text-xl sm:text-2xl font-extrabold text-cyan-100 tracking-tight select-text">
-                        {activeAlertRecord.procedureName || activeAlertRecord.drug}
+                        {formatInterventionDisplay(activeAlertRecord)}
                       </div>
                       <div className="text-xs text-cyan-300/80 mt-1">
                         Prehospital emergency intervention
@@ -629,7 +762,7 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                         Medication Administered
                       </span>
                       <div className="font-display text-2xl sm:text-3xl font-extrabold text-teal-100 tracking-tight select-text">
-                        {activeAlertRecord.drug}
+                        {formatInterventionDisplay(activeAlertRecord)}
                       </div>
                       <div className="text-xs text-teal-300/80 mt-1">
                         Verified by responding crew
@@ -774,8 +907,12 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
               )}
 
               {/* Clean Clinical Handover Record Actions */}
-              <div className="border border-white/[0.08] rounded-2xl overflow-hidden bg-black/40 select-text">
-                <div className="bg-white/[0.03] px-4 py-3 flex items-center justify-between flex-wrap gap-2 select-text">
+              <div className="border border-white/[0.08] rounded-2xl bg-black/40 select-text">
+                <div
+                  className={`bg-white/[0.03] px-4 py-3 ${
+                    showDetails ? 'rounded-t-2xl' : 'rounded-2xl'
+                  } flex items-center justify-between flex-wrap gap-2 select-text`}
+                >
                   <div className="flex items-center gap-2 select-text">
                     <FileText className="w-4 h-4 text-teal-400" />
                     <span className="text-xs font-bold text-slate-200 select-text">
@@ -791,25 +928,11 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                       <Eye className="w-3.5 h-3.5 text-teal-400" />
                       {showDetails ? 'Hide Summary' : 'View Summary'}
                     </button>
-                    <button
-                      onClick={() => handleCopySummary(activeAlertRecord)}
-                      className="px-3 py-1.5 text-xs font-semibold text-slate-200 hover:text-white bg-white/[0.06] hover:bg-white/[0.12] rounded-lg border border-white/[0.1] transition-all flex items-center gap-1.5 min-h-[34px]"
-                    >
-                      <Copy className="w-3.5 h-3.5 text-teal-400" />
-                      {copiedToast ? 'Copied!' : 'Copy Note'}
-                    </button>
-                    <button
-                      onClick={() => exportSingleFHIRJson(activeAlertRecord)}
-                      className="px-3 py-1.5 text-xs font-semibold text-slate-200 hover:text-white bg-white/[0.06] hover:bg-white/[0.12] rounded-lg border border-white/[0.1] transition-all flex items-center gap-1.5 min-h-[34px]"
-                    >
-                      <Download className="w-3.5 h-3.5 text-teal-400" />
-                      Export
-                    </button>
                   </div>
                 </div>
 
                 {showDetails && (
-                  <div className="p-4 border-t border-white/[0.07] bg-[#04070D] grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs text-slate-300 select-text">
+                  <div className="p-4 border-t border-white/[0.07] bg-[#04070D] rounded-b-2xl grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs text-slate-300 select-text">
                     <div>
                       <span className="text-slate-500 block text-[11px]">Unit & Crew</span>
                       <span className="font-semibold text-slate-100">MEDIC-04 · ALS Rescue</span>
@@ -824,8 +947,8 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                       <span className="text-slate-500 block text-[11px]">Treatment</span>
                       <span className="font-semibold text-teal-300">
                         {activeAlertRecord.isProcedure
-                          ? activeAlertRecord.procedureName || activeAlertRecord.drug
-                          : `${activeAlertRecord.drug}${activeAlertRecord.unit !== 'N/A' ? ` · ${activeAlertRecord.dose} ${activeAlertRecord.unit}` : ''}${activeAlertRecord.route !== 'N/A' ? ` (${activeAlertRecord.route})` : ''}`}
+                          ? formatInterventionDisplay(activeAlertRecord)
+                          : `${formatInterventionDisplay(activeAlertRecord)}${activeAlertRecord.unit !== 'N/A' ? ` · ${activeAlertRecord.dose} ${activeAlertRecord.unit}` : ''}${activeAlertRecord.route !== 'N/A' ? ` (${activeAlertRecord.route})` : ''}`}
                       </span>
                     </div>
                     <div>
@@ -1025,6 +1148,21 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                 Prehospital medications and interventions reported by responding EMS crews.
               </p>
             </div>
+
+            {exportableRecords.length > 0 && (
+              <div className="flex items-center gap-2 flex-wrap">
+                <button
+                  id="btn-copy-log"
+                  type="button"
+                  onClick={() => handleCopySummary(exportableRecords, 'log')}
+                  className="px-3 py-1.5 text-xs font-semibold text-slate-200 hover:text-white bg-white/[0.06] hover:bg-white/[0.12] rounded-lg border border-white/[0.1] transition-all flex items-center gap-1.5 min-h-[34px]"
+                >
+                  <Copy className="w-3.5 h-3.5 text-teal-400" />
+                  <span>{copiedId === 'log' ? 'Copied!' : 'Copy Handover'}</span>
+                </button>
+                <HandoverExportMenu id="btn-export-log" records={exportableRecords} patients={patients} />
+              </div>
+            )}
           </div>
 
           {records.length === 0 ? (
@@ -1057,7 +1195,7 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                               </span>
                             )}
                             <span className="font-display text-base font-bold text-slate-100 select-text">
-                              {rec.isProcedure ? (rec.procedureName || rec.drug) : rec.drug}
+                              {formatInterventionDisplay(rec)}
                             </span>
                             {rec.isProcedure ? (
                               <span className="text-[11px] font-bold bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 px-2 py-0.5 rounded-full select-text">
@@ -1128,17 +1266,17 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                           <span className="font-semibold text-slate-300">Handover Note Details</span>
                           <div className="flex items-center gap-3">
                             <button
-                              onClick={() => handleCopySummary(rec)}
+                              onClick={() => handleCopySummary([rec], rec.id)}
                               className="text-teal-300 hover:text-teal-200 hover:underline flex items-center gap-1 min-h-[28px]"
                             >
-                              <Copy className="w-3 h-3" /> Copy
+                              <Copy className="w-3 h-3" /> {copiedId === rec.id ? 'Copied!' : 'Copy'}
                             </button>
-                            <button
-                              onClick={() => exportSingleFHIRJson(rec)}
-                              className="text-teal-300 hover:text-teal-200 hover:underline flex items-center gap-1 min-h-[28px]"
-                            >
-                              <Download className="w-3 h-3" /> Export
-                            </button>
+                            <HandoverExportMenu
+                              compact
+                              id={`btn-export-row-${rec.id}`}
+                              records={[rec]}
+                              patients={patients}
+                            />
                           </div>
                         </div>
                         <div className="bg-[#04070D] p-3.5 rounded-xl border border-white/[0.07] grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-slate-300 select-text">

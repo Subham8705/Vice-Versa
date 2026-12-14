@@ -8,6 +8,7 @@ import {
   FilePlus2,
   Stethoscope,
   X,
+  AlertTriangle,
 } from 'lucide-react';
 import type { ExtractedNERResult, MedRoute, MedReason, MedUnit } from '../lib/types';
 import { formatTimeHHMM } from '../lib/fhir';
@@ -50,12 +51,15 @@ function toTimeInputValue(iso: string): string {
 interface DraftClinicalNoteCardProps {
   extracted: ExtractedNERResult;
   selectedTreatment: string;
+  brandSpoken?: string;
   selectedDose: string;
   selectedUnit: MedUnit | null;
+  doseFromBrand?: boolean;
   selectedRoute: MedRoute | null;
   selectedReason: MedReason | null;
   administeredTime: string;
   additionalDetails: string;
+  negatedAlerts?: string[];
   safetyWarnings: string[];
   safetyAcknowledged: boolean;
   isSealing: boolean;
@@ -73,12 +77,15 @@ interface DraftClinicalNoteCardProps {
 export const DraftClinicalNoteCard: React.FC<DraftClinicalNoteCardProps> = ({
   extracted,
   selectedTreatment,
+  brandSpoken,
   selectedDose,
   selectedUnit,
+  doseFromBrand = false,
   selectedRoute,
   selectedReason,
   administeredTime,
   additionalDetails,
+  negatedAlerts = [],
   safetyWarnings,
   safetyAcknowledged,
   isSealing,
@@ -93,8 +100,16 @@ export const DraftClinicalNoteCard: React.FC<DraftClinicalNoteCardProps> = ({
   onConfirmEntry,
 }) => {
   const missingTreatment = !selectedTreatment.trim();
+  const isMedicationMissingDose = !extracted.isProcedure && !missingTreatment && !selectedDose.trim();
+  const hasCriticalSafetyWarning = safetyWarnings.some((w) => w.includes('CRITICAL HIGH-RISK'));
   const hasUnacknowledgedWarning = safetyWarnings.length > 0 && !safetyAcknowledged;
   const canConfirm = !missingTreatment && !hasUnacknowledgedWarning && !isSealing;
+  const normalizedBrandDisplay =
+    !missingTreatment &&
+    brandSpoken &&
+    !selectedTreatment.toLowerCase().includes(brandSpoken.toLowerCase())
+      ? `${selectedTreatment.trim()} (${brandSpoken})`
+      : null;
 
   const handleTimeInputChange = (timeStr: string) => {
     const parts = timeStr.split(':');
@@ -274,23 +289,52 @@ export const DraftClinicalNoteCard: React.FC<DraftClinicalNoteCardProps> = ({
               </button>
             )}
           </div>
+
+          {normalizedBrandDisplay && (
+            <div className="mt-2 flex items-center gap-2 flex-wrap text-xs">
+              <span className="inline-flex items-center gap-1.5 bg-teal-50 text-teal-900 border border-teal-200 px-2.5 py-0.5 rounded-full font-semibold">
+                <span>Recorded as:</span>
+                <strong className="font-bold">{normalizedBrandDisplay}</strong>
+              </span>
+            </div>
+          )}
         </div>
 
         {/* ROW: 2. DOSE (OPTIONAL) + 3. ROUTE (OPTIONAL) */}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-          {/* 2. DOSE (OPTIONAL) */}
+          {/* 2. DOSE */}
           <div
             id="draft-entity-dose"
-            className="p-3.5 sm:p-4 rounded-2xl border border-slate-200/90 bg-white shadow-sm space-y-2"
+            className={`p-3.5 sm:p-4 rounded-2xl border shadow-sm space-y-2 transition-all ${
+              isMedicationMissingDose
+                ? 'bg-amber-50/60 border-amber-300 border-l-4 border-l-amber-500'
+                : 'border-slate-200/90 bg-white'
+            }`}
           >
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
               <label htmlFor="input-dose-field" className="text-xs font-bold uppercase tracking-wider text-slate-800 flex items-center gap-1.5">
-                <span className="w-2 h-2 rounded-full bg-sky-600" />
+                <span className={`w-2 h-2 rounded-full ${isMedicationMissingDose ? 'bg-amber-500' : 'bg-sky-600'}`} />
                 <span>2. Dose</span>
               </label>
-              <span className="text-[10px] font-semibold text-slate-500 bg-slate-100 border border-slate-200 px-2 py-0.5 rounded-full">
-                Optional
-              </span>
+              {doseFromBrand && selectedDose ? (
+                <span
+                  id="badge-dose-from-brand"
+                  className="text-[10px] font-bold text-teal-900 bg-teal-50 border border-teal-300 px-2 py-0.5 rounded-full"
+                >
+                  from brand — verify
+                </span>
+              ) : isMedicationMissingDose ? (
+                <span
+                  id="badge-dose-missing-amber"
+                  className="text-[10px] font-bold text-amber-900 bg-amber-100 border border-amber-300 px-2 py-0.5 rounded-full"
+                >
+                  Dose needed — verify
+                </span>
+              ) : (
+                <span className="text-[10px] font-semibold text-slate-500 bg-slate-100 border border-slate-200 px-2 py-0.5 rounded-full">
+                  Optional
+                </span>
+              )}
             </div>
 
             <div className="flex items-center gap-2">
@@ -445,6 +489,30 @@ export const DraftClinicalNoteCard: React.FC<DraftClinicalNoteCardProps> = ({
           </div>
         </div>
 
+        {/* NEGATION / ALLERGY GUARDRAIL BANNER */}
+        {negatedAlerts.length > 0 && (
+          <div
+            id="negation-allergy-alert"
+            className="bg-amber-50/90 border border-amber-300 border-l-4 border-l-amber-500 rounded-2xl p-3.5 sm:p-4 space-y-1.5 animate-in fade-in select-text"
+          >
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="w-5 h-5 text-amber-600 flex-shrink-0 mt-0.5" />
+              <div className="flex-1 text-xs text-amber-950">
+                <h4 className="font-bold uppercase tracking-wide">
+                  Not Administered / Allergy Flagged (Not Logged as Medication)
+                </h4>
+                <div className="space-y-1 mt-1">
+                  {negatedAlerts.map((alertText, i) => (
+                    <p key={i} className="font-semibold select-text">
+                      • {alertText}
+                    </p>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* 6. OTHER DETAILS (PATIENT REACTION, FOLLOW-UP CARE & CONTEXT) */}
         <div
           id="draft-entity-other-details"
@@ -475,14 +543,21 @@ export const DraftClinicalNoteCard: React.FC<DraftClinicalNoteCardProps> = ({
 
         {/* CLINICAL SAFETY WARNINGS */}
         {safetyWarnings.length > 0 && (
-          <div className="bg-rose-50/90 border border-rose-200 border-l-4 border-l-rose-600 rounded-2xl p-3.5 sm:p-4 space-y-2.5 animate-in fade-in select-text">
+          <div
+            id={hasCriticalSafetyWarning ? 'high-risk-dose-banner' : 'clinical-safety-banner'}
+            className={`rounded-2xl p-3.5 sm:p-4 space-y-2.5 animate-in fade-in select-text border border-l-4 ${
+              hasCriticalSafetyWarning
+                ? 'bg-red-50 border-red-400 border-l-red-600 shadow-sm'
+                : 'bg-rose-50/90 border-rose-200 border-l-rose-600'
+            }`}
+          >
             <div className="flex items-start gap-2.5">
-              <ShieldAlert className="w-5 h-5 text-rose-600 flex-shrink-0 mt-0.5" />
+              <ShieldAlert className="w-5 h-5 text-red-600 flex-shrink-0 mt-0.5" />
               <div className="flex-1">
-                <h4 className="text-xs font-bold text-rose-950 uppercase tracking-wide">
-                  Clinical Safety Alert
+                <h4 className="text-xs font-bold text-red-950 uppercase tracking-wide">
+                  {hasCriticalSafetyWarning ? 'High-Risk Emergency Dose Warning' : 'Clinical Safety Alert'}
                 </h4>
-                <div className="space-y-1 mt-1 text-xs text-rose-900">
+                <div className="space-y-1 mt-1 text-xs text-red-900">
                   {safetyWarnings.map((warn, i) => (
                     <p key={i} className="font-semibold select-text">
                       • {warn}

@@ -8,6 +8,10 @@ import {
   normalizeReasonSpan,
   normalizeRouteSpan,
 } from './extract';
+import {
+  extractNegatedAndAllergyDrugs,
+  matchIndianDrugDictionary,
+} from '../data/indianDrugDictionary';
 
 export type NEREngineType = 'onnx' | 'fallback' | 'transformers-quantized' | 'clinical-rule-hybrid';
 export type NERModelStatus = 'idle' | 'loading' | 'cached' | 'ready' | 'fallback';
@@ -30,8 +34,11 @@ export interface GlinerEntitySpan {
 
 export interface ExtractedNERResult {
   drug: string | null;
+  brandSpoken?: string;
+  drugCode?: string;
   dose: number | null;
   unit: MedUnit | null;
+  doseFromBrand?: boolean;
   route: MedRoute | null;
   reason: MedReason | null;
   administeredAt: string; // ISO 8601
@@ -51,6 +58,8 @@ export interface ExtractedNERResult {
   tokens: NERToken[];
   isProcedure: boolean;
   procedureName: string | null;
+  additionalDetails?: string;
+  negatedAlerts?: string[];
   extractedFields: {
     drug: boolean;
     dose: boolean;
@@ -296,24 +305,47 @@ export function mergeGlinerSpans(
     return baseResult;
   }
 
-  const medSpan = pickTopEntity(entities, ['medication']);
-  const procSpan = pickTopEntity(entities, ['medical procedure']);
-  const doseSpan = pickTopEntity(entities, ['dosage']);
-  const routeSpan = pickTopEntity(entities, ['administration route']);
-  const reasonSpan = pickTopEntity(entities, ['medical condition', 'symptom']);
+  // If the entire note is an allergy/negated medication statement with no active administered entry,
+  // never let zero-shot spans turn an allergy/denied drug into an administered medication or procedure.
+  const negationCheck = extractNegatedAndAllergyDrugs(text);
+  const hasNegatedAlerts = negationCheck.negatedAlerts.length > 0;
+  if (hasNegatedAlerts && !baseResult.drug && !baseResult.isProcedure) {
+    return baseResult;
+  }
+
+  // Exclude GLiNER spans that belong solely to a negated clause
+  const activeTextLower = negationCheck.cleanedText.toLowerCase();
+  const safeEntities = hasNegatedAlerts
+    ? entities.filter((e) => activeTextLower.includes(e.spanText.trim().toLowerCase()))
+    : entities;
+
+  const medSpan = pickTopEntity(safeEntities, ['medication']);
+  const procSpan = pickTopEntity(safeEntities, ['medical procedure']);
+  const doseSpan = pickTopEntity(safeEntities, ['dosage']);
+  const routeSpan = pickTopEntity(safeEntities, ['administration route']);
+  const reasonSpan = pickTopEntity(safeEntities, ['medical condition', 'symptom']);
 
   let drug = baseResult.drug;
+  let brandSpoken = baseResult.brandSpoken;
+  let drugCode = baseResult.drugCode;
   let isProcedure = Boolean(baseResult.isProcedure);
   let procedureName = baseResult.procedureName || null;
 
-  // Prefer explicit clinical lexicon normalization, or accept unseen GLiNER medication/procedure spans
+  // Prefer explicit Indian Brand / Clinical lexicon normalization, or accept unseen GLiNER medication/procedure spans
   if (!drug && medSpan) {
     const procAlias = normalizeProcedureName(medSpan.spanText);
     if (procAlias) {
       isProcedure = true;
       procedureName = procAlias;
     } else {
-      drug = normalizeDrugName(medSpan.spanText) || toTitleCase(medSpan.spanText);
+      const dictMatch = matchIndianDrugDictionary(medSpan.spanText);
+      if (dictMatch) {
+        drug = dictMatch.entry.generic;
+        brandSpoken = dictMatch.brandSpoken;
+        drugCode = dictMatch.entry.drugCode;
+      } else {
+        drug = normalizeDrugName(medSpan.spanText) || toTitleCase(medSpan.spanText);
+      }
       isProcedure = false;
       procedureName = null;
     }
@@ -324,13 +356,25 @@ export function mergeGlinerSpans(
 
   let dose = baseResult.dose;
   let unit = baseResult.unit;
+  let doseFromBrand = Boolean(baseResult.doseFromBrand);
   if ((dose === null || unit === null) && doseSpan) {
     const parsedDose = normalizeDoseUnitSpan(doseSpan.spanText);
     if (parsedDose.unit !== null) {
       dose = parsedDose.dose;
       unit = parsedDose.unit;
+      doseFromBrand = false;
     } else if (parsedDose.dose !== null && !isProcedure) {
       dose = parsedDose.dose;
+      doseFromBrand = false;
+    }
+  }
+
+  if (dose === null && unit === null && medSpan) {
+    const dictMatch = matchIndianDrugDictionary(medSpan.spanText);
+    if (dictMatch?.fixedStrength) {
+      dose = dictMatch.fixedStrength.value;
+      unit = dictMatch.fixedStrength.unit;
+      doseFromBrand = true;
     }
   }
 
@@ -343,6 +387,7 @@ export function mergeGlinerSpans(
   if (isProcedure && !unit) {
     dose = null;
     route = null;
+    doseFromBrand = false;
   }
 
   let reason = baseResult.reason;
@@ -356,8 +401,11 @@ export function mergeGlinerSpans(
   return {
     ...baseResult,
     drug,
+    brandSpoken,
+    drugCode,
     dose,
     unit,
+    doseFromBrand,
     route,
     reason,
     isProcedure,
@@ -386,7 +434,8 @@ export function tokenizeAndTag(
   timeType: string,
   isProcedure: boolean = false,
   procedureName: string | null = null,
-  glinerEntities: GlinerEntitySpan[] = []
+  glinerEntities: GlinerEntitySpan[] = [],
+  brandSpoken?: string
 ): NERToken[] {
   if (!text.trim()) return [];
 
@@ -447,9 +496,16 @@ export function tokenizeAndTag(
   }
 
   if (drug && !spans.some((s) => s.tag === 'DRUG')) {
-    const escapedDrug = drug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const dictMatch = matchIndianDrugDictionary(extractNegatedAndAllergyDrugs(text).cleanedText);
+    const terms: string[] = [drug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')];
+    if (brandSpoken) {
+      terms.push(brandSpoken.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    }
+    if (dictMatch?.matchedSurfaceText) {
+      terms.push(dictMatch.matchedSurfaceText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    }
     const drugPattern = new RegExp(
-      `\\b${escapedDrug.toLowerCase()}\\b|\\b(versed|adrenaline|epi|morphine|sublimaze|narcan|asa|aspirin|nitro|gtn|txa|cordarone|zofran|albuterol|ventolin|atrovent|valium|ketalar|d50|dextrose|oral glucose|glucagon|oxygen|o2|saline|nacl)\\b`,
+      `\\b(?:${terms.join('|')})\\b|\\b(versed|adrenaline|epi|morphine|sublimaze|narcan|asa|aspirin|nitro|gtn|txa|cordarone|zofran|albuterol|ventolin|atrovent|valium|ketalar|d50|dextrose|oral glucose|glucagon|oxygen|o2|saline|nacl)\\b`,
       'gi'
     );
     let m: RegExpExecArray | null;
@@ -626,7 +682,8 @@ export async function extractMedicationNER(
     finalRecord.timeType,
     finalRecord.isProcedure,
     finalRecord.procedureName,
-    workerRes.entities
+    workerRes.entities,
+    finalRecord.brandSpoken
   );
 
   const endTime = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -640,19 +697,26 @@ export async function extractMedicationNER(
       intervention: finalRecord.isProcedure
         ? finalRecord.procedureName || finalRecord.drug
         : finalRecord.drug,
+      brandSpoken: finalRecord.brandSpoken,
+      drugCode: finalRecord.drugCode,
       isProcedure: Boolean(finalRecord.isProcedure),
       dose: finalRecord.dose,
       unit: finalRecord.unit,
+      doseFromBrand: Boolean(finalRecord.doseFromBrand),
       route: finalRecord.route,
       indication: finalRecord.reason,
+      negatedAlerts: finalRecord.negatedAlerts,
       spans: workerRes.entities,
     },
   });
 
   return {
     drug: finalRecord.drug,
+    brandSpoken: finalRecord.brandSpoken,
+    drugCode: finalRecord.drugCode,
     dose: finalRecord.dose,
     unit: finalRecord.unit,
+    doseFromBrand: Boolean(finalRecord.doseFromBrand),
     route: finalRecord.route,
     reason: finalRecord.reason,
     administeredAt: finalRecord.administeredAt,
@@ -661,6 +725,8 @@ export async function extractMedicationNER(
     timeType: finalRecord.timeType,
     isProcedure: Boolean(finalRecord.isProcedure),
     procedureName: finalRecord.procedureName || null,
+    additionalDetails: finalRecord.additionalDetails,
+    negatedAlerts: finalRecord.negatedAlerts,
     engine: engineUsed,
     modelName: modelNameUsed,
     latencyMs,

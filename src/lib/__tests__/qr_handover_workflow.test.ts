@@ -520,7 +520,7 @@ describe('QR-Based Structured Patient Clinical Handover System', () => {
 
     // Offline AI/NLP clinical extraction for medication & procedure
     const medParsed = await extractMedicationNER('Gave 1 g TXA IV for trauma bleeding');
-    expect(medParsed.drug).toBe('TXA (Tranexamic Acid)');
+    expect(medParsed.drug).toBe('Tranexamic Acid');
 
     const procParsed = await extractMedicationNER('Applied tourniquet to right leg for trauma bleeding');
     expect(procParsed.isProcedure).toBe(true);
