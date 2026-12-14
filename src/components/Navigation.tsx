@@ -12,10 +12,11 @@ import {
   UserPlus,
   UserCheck,
   User,
+  UserRoundCheck,
 } from 'lucide-react';
 import type { PatientEncounter, ViewMode } from '../lib/types';
 
-export type TabType = 'capture' | 'runsheet';
+export type TabType = 'capture' | 'clinical' | 'runsheet';
 
 interface NavigationProps {
   activeTab: TabType;
@@ -252,6 +253,35 @@ export const Navigation: React.FC<NavigationProps> = ({
                 </button>
 
                 <button
+                  id="nav-tab-clinical-desktop"
+                  type="button"
+                  onClick={() => handleSelectWorkflowTab('clinical')}
+                  className={`w-full flex items-center gap-3 px-3.5 py-3 rounded-xl font-medium text-sm transition-all duration-200 text-left ${
+                    activeTab === 'clinical'
+                      ? 'bg-teal-600 text-white shadow-md shadow-teal-700/20'
+                      : 'text-slate-700 hover:bg-slate-100/90 hover:text-slate-900 border border-transparent hover:border-slate-200/70'
+                  }`}
+                >
+                  <div
+                    className={`p-2 rounded-lg transition-colors ${
+                      activeTab === 'clinical'
+                        ? 'bg-white/15 text-white'
+                        : 'bg-slate-100 text-slate-500'
+                    }`}
+                  >
+                    <UserRoundCheck className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className={`font-semibold text-sm ${activeTab === 'clinical' ? 'text-white' : 'text-slate-900'}`}>
+                      Patient Clinical Info
+                    </div>
+                    <div className={`text-[11px] truncate ${activeTab === 'clinical' ? 'text-teal-100' : 'text-slate-500'}`}>
+                      Vitals, history & handover
+                    </div>
+                  </div>
+                </button>
+
+                <button
                   id="nav-tab-runsheet-desktop"
                   type="button"
                   onClick={() => handleSelectWorkflowTab('runsheet')}
@@ -383,7 +413,7 @@ export const Navigation: React.FC<NavigationProps> = ({
             : 'bg-white/95 border-slate-200/80 text-slate-700'
         }`}
       >
-        <div className="grid grid-cols-3 max-w-md mx-auto px-2 py-1.5">
+        <div className="grid grid-cols-4 max-w-md mx-auto px-2 py-1.5">
           {/* Tab 1: Capture */}
           <button
             id="nav-tab-capture-mobile"
@@ -400,7 +430,7 @@ export const Navigation: React.FC<NavigationProps> = ({
             }`}
           >
             <div
-              className={`px-3.5 py-1 rounded-full mb-0.5 transition-all ${
+              className={`px-3 py-1 rounded-full mb-0.5 transition-all ${
                 viewMode === 'paramedic' && activeTab === 'capture'
                   ? 'bg-teal-100/90 text-teal-700'
                   : ''
@@ -409,6 +439,33 @@ export const Navigation: React.FC<NavigationProps> = ({
               <Mic className="w-4 h-4" />
             </div>
             <span className="text-[11px] tracking-tight">Capture</span>
+          </button>
+
+          {/* Tab 2: Patient Info */}
+          <button
+            id="nav-tab-clinical-mobile"
+            type="button"
+            onClick={() => {
+              onSelectViewMode('paramedic');
+              onSelectTab('clinical');
+              onClose();
+            }}
+            className={`flex flex-col items-center justify-center py-1 px-1 min-h-[52px] rounded-2xl transition-all active:scale-95 ${
+              viewMode === 'paramedic' && activeTab === 'clinical'
+                ? 'text-teal-700 font-bold'
+                : 'text-slate-500 hover:text-slate-800 font-medium'
+            }`}
+          >
+            <div
+              className={`px-3 py-1 rounded-full mb-0.5 transition-all ${
+                viewMode === 'paramedic' && activeTab === 'clinical'
+                  ? 'bg-teal-100/90 text-teal-700'
+                  : ''
+              }`}
+            >
+              <UserRoundCheck className="w-4 h-4" />
+            </div>
+            <span className="text-[11px] tracking-tight">Patient</span>
           </button>
 
           {/* Tab 2: Run-sheet */}

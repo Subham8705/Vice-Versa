@@ -7,6 +7,7 @@ import {
   RotateCcw,
   Sparkles,
   CheckCircle2,
+  UserRoundCheck,
 } from 'lucide-react';
 import type { ConfirmedRecord, PatientEncounter } from '../lib/types';
 import { exportFHIRJson, formatRunSheetSummary, formatTimeHHMM } from '../lib/fhir';
@@ -17,6 +18,7 @@ interface RunSheetTabProps {
   records: ConfirmedRecord[];
   onRefreshRecords: () => void;
   onGoToCapture: () => void;
+  onGoToClinicalInfo?: () => void;
 }
 
 export const RunSheetTab: React.FC<RunSheetTabProps> = ({
@@ -24,6 +26,7 @@ export const RunSheetTab: React.FC<RunSheetTabProps> = ({
   records,
   onRefreshRecords,
   onGoToCapture,
+  onGoToClinicalInfo,
 }) => {
   const [copiedToast, setCopiedToast] = useState(false);
   const [showClearConfirm, setShowClearConfirm] = useState(false);
@@ -79,6 +82,17 @@ export const RunSheetTab: React.FC<RunSheetTabProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {onGoToClinicalInfo && (
+              <button
+                id="btn-runsheet-to-clinical"
+                onClick={onGoToClinicalInfo}
+                className="flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-xl text-xs font-bold transition-all min-h-[42px] bg-teal-600 hover:bg-teal-700 text-white shadow-sm active:scale-95"
+              >
+                <UserRoundCheck className="w-4 h-4" />
+                <span>Patient Info & Handover</span>
+              </button>
+            )}
+
             <button
               id="btn-export-fhir"
               onClick={handleExportRecord}

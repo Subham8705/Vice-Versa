@@ -1,4 +1,9 @@
-import type { ConfirmedRecord } from './types';
+import type {
+  ConfirmedRecord,
+  PatientClinicalProfile,
+  UnifiedClinicalHandoverRecord,
+  VitalSignObservation,
+} from './types';
 import { sortRecordsByHLC } from './hlc';
 
 export function formatTimeHHMM(isoString: string): string {
@@ -211,4 +216,324 @@ export function formatRunSheetSummary(records: ConfirmedRecord[]): string {
     ...lines,
     `==========================================`,
   ].join('\n');
+}
+
+export function displayOrUnknown(value: string | number | null | undefined, fallback = 'Not Recorded'): string {
+  if (value === null || value === undefined) return fallback;
+  const text = String(value).trim();
+  return text.length > 0 ? text : fallback;
+}
+
+function mapFhirGender(gender?: string): 'male' | 'female' | 'other' | 'unknown' {
+  const g = (gender || '').toLowerCase();
+  if (g === 'male') return 'male';
+  if (g === 'female') return 'female';
+  if (g === 'other') return 'other';
+  return 'unknown';
+}
+
+function buildVitalObservationResource(
+  vital: VitalSignObservation,
+  patientId: string,
+  encounterId: string
+): any {
+  const components: any[] = [];
+  if (vital.bloodPressureSystolic !== null || vital.bloodPressureDiastolic !== null) {
+    components.push({
+      code: {
+        coding: [{ system: 'http://loinc.org', code: '85354-9', display: 'Blood pressure panel' }],
+        text: 'Blood Pressure',
+      },
+      valueString: `${vital.bloodPressureSystolic ?? '--'}/${vital.bloodPressureDiastolic ?? '--'} mmHg`,
+    });
+  }
+  if (vital.heartRate !== null) {
+    components.push({
+      code: { coding: [{ system: 'http://loinc.org', code: '8867-4', display: 'Heart rate' }], text: 'Heart Rate' },
+      valueQuantity: { value: vital.heartRate, unit: 'beats/min', system: 'http://unitsofmeasure.org', code: '/min' },
+    });
+  }
+  if (vital.respiratoryRate !== null) {
+    components.push({
+      code: { coding: [{ system: 'http://loinc.org', code: '9279-1', display: 'Respiratory rate' }], text: 'Respiratory Rate' },
+      valueQuantity: { value: vital.respiratoryRate, unit: 'breaths/min', system: 'http://unitsofmeasure.org', code: '/min' },
+    });
+  }
+  if (vital.spo2 !== null) {
+    components.push({
+      code: { coding: [{ system: 'http://loinc.org', code: '59408-5', display: 'Oxygen saturation' }], text: 'SpO2' },
+      valueQuantity: { value: vital.spo2, unit: '%', system: 'http://unitsofmeasure.org', code: '%' },
+    });
+  }
+  if (vital.temperature !== null) {
+    components.push({
+      code: { coding: [{ system: 'http://loinc.org', code: '8310-5', display: 'Body temperature' }], text: 'Temperature' },
+      valueQuantity: { value: vital.temperature, unit: vital.temperatureUnit === 'F' ? '[degF]' : 'Cel' },
+    });
+  }
+  if (vital.gcs !== null) {
+    components.push({
+      code: { coding: [{ system: 'http://loinc.org', code: '9269-2', display: 'Glasgow coma score total' }], text: 'GCS' },
+      valueQuantity: { value: vital.gcs, unit: '{score}' },
+    });
+  }
+  if (vital.bloodGlucose !== null) {
+    components.push({
+      code: { coding: [{ system: 'http://loinc.org', code: '2339-0', display: 'Glucose [Mass/volume] in Blood' }], text: 'Blood Glucose' },
+      valueQuantity: { value: vital.bloodGlucose, unit: 'mg/dL' },
+    });
+  }
+
+  return {
+    resourceType: 'Observation',
+    id: vital.id,
+    identifier: [
+      { system: 'urn:f2r:hlc:timestamp', value: vital.hlcTimestamp },
+      { system: 'urn:f2r:provenance:source', value: vital.source },
+    ],
+    status: 'final',
+    category: [
+      {
+        coding: [
+          {
+            system: 'http://terminology.hl7.org/CodeSystem/observation-category',
+            code: 'vital-signs',
+            display: 'Vital Signs',
+          },
+        ],
+      },
+    ],
+    code: {
+      coding: [{ system: 'http://loinc.org', code: '85353-1', display: 'Vital signs panel' }],
+      text: 'Prehospital Vital Signs Observation',
+    },
+    subject: { reference: `Patient/${patientId}` },
+    encounter: { reference: `Encounter/${encounterId}` },
+    effectiveDateTime: vital.recordedAt,
+    component: components,
+  };
+}
+
+/**
+ * Builds a unified HL7 FHIR R4 Bundle combining Patient, Encounter, AllergyIntolerance,
+ * Condition/Clinical Impression, vital-sign Observations, and existing verified
+ * MedicationAdministration / Procedure resources.
+ */
+export function buildUnifiedClinicalFHIRBundle(
+  profile: PatientClinicalProfile,
+  records: ConfirmedRecord[],
+  handoverMeta?: { handoverId: string; hlcTimestamp: string; status: string }
+): any {
+  const orderedRecords = sortRecordsByHLC(records, 'asc');
+  const patientId = profile.patientId;
+  const encounterId = profile.encounterId;
+  const patientNameText =
+    profile.identification.identificationStatus === 'Unidentified'
+      ? profile.identification.fullName.trim() || 'Unidentified Patient'
+      : profile.identification.fullName.trim() || 'Unknown';
+
+  const patientResource = {
+    resourceType: 'Patient',
+    id: patientId,
+    identifier: [
+      { system: 'urn:f2r:patient:id', value: patientId },
+      { system: 'urn:f2r:patient:identification-status', value: profile.identification.identificationStatus },
+    ],
+    name: [{ text: patientNameText }],
+    gender: mapFhirGender(profile.identification.gender),
+    ...(profile.identification.dateOfBirth ? { birthDate: profile.identification.dateOfBirth } : {}),
+    extension:
+      profile.identification.age !== null
+        ? [
+            {
+              url: 'urn:f2r:extension:stated-age',
+              valueString: `${profile.identification.age} ${profile.identification.ageUnit}`,
+            },
+          ]
+        : [],
+  };
+
+  const encounterResource = {
+    resourceType: 'Encounter',
+    id: encounterId,
+    identifier: [
+      { system: 'urn:f2r:incident:id', value: profile.emergency.incidentId },
+      { system: 'urn:f2r:hlc:timestamp', value: handoverMeta?.hlcTimestamp || profile.hlcTimestamp },
+      { system: 'urn:f2r:ambulance:id', value: profile.paramedicDetails.ambulanceId || 'MEDIC-04' },
+    ],
+    status: handoverMeta?.status === 'RECONCILED' || handoverMeta?.status === 'ACKNOWLEDGED' ? 'finished' : 'in-progress',
+    class: {
+      system: 'http://terminology.hl7.org/CodeSystem/v3-ActCode',
+      code: 'EMER',
+      display: 'emergency',
+    },
+    subject: { reference: `Patient/${patientId}`, display: patientNameText },
+    period: {
+      start: profile.emergency.incidentDateTime || profile.updatedAt,
+      ...(profile.paramedicDetails.handoverTime ? { end: profile.paramedicDetails.handoverTime } : {}),
+    },
+    reasonCode: profile.emergency.chiefComplaint
+      ? [{ text: profile.emergency.chiefComplaint }]
+      : [],
+    location: profile.emergency.incidentLocation
+      ? [{ location: { display: profile.emergency.incidentLocation } }]
+      : [],
+    serviceProvider: profile.paramedicDetails.hospitalDestination
+      ? { display: profile.paramedicDetails.hospitalDestination }
+      : undefined,
+  };
+
+  const entries: any[] = [
+    { fullUrl: `urn:uuid:patient-${patientId}`, resource: patientResource },
+    { fullUrl: `urn:uuid:encounter-${encounterId}`, resource: encounterResource },
+  ];
+
+  if (profile.medicalHistory.knownAllergies.trim()) {
+    entries.push({
+      fullUrl: `urn:uuid:allergy-${patientId}`,
+      resource: {
+        resourceType: 'AllergyIntolerance',
+        id: `allergy-${patientId}`,
+        clinicalStatus: {
+          coding: [{ system: 'http://terminology.hl7.org/CodeSystem/allergyintolerance-clinical', code: 'active' }],
+        },
+        code: { text: profile.medicalHistory.knownAllergies.trim() },
+        patient: { reference: `Patient/${patientId}` },
+      },
+    });
+  }
+
+  if (profile.medicalHistory.existingConditions.trim()) {
+    entries.push({
+      fullUrl: `urn:uuid:condition-${patientId}`,
+      resource: {
+        resourceType: 'Condition',
+        id: `condition-${patientId}`,
+        clinicalStatus: {
+          coding: [{ system: 'http://terminology.hl7.org/CodeSystem/condition-clinical', code: 'active' }],
+        },
+        code: { text: profile.medicalHistory.existingConditions.trim() },
+        subject: { reference: `Patient/${patientId}` },
+      },
+    });
+  }
+
+  for (const vital of profile.vitals) {
+    entries.push({
+      fullUrl: `urn:uuid:${vital.id}`,
+      resource: buildVitalObservationResource(vital, patientId, encounterId),
+    });
+  }
+
+  const assessmentParts = [
+    profile.clinicalAssessment.consciousnessLevel
+      ? `Consciousness: ${profile.clinicalAssessment.consciousnessLevel}`
+      : null,
+    profile.clinicalAssessment.airwayCondition
+      ? `Airway: ${profile.clinicalAssessment.airwayCondition}`
+      : null,
+    profile.clinicalAssessment.breathingCondition
+      ? `Breathing: ${profile.clinicalAssessment.breathingCondition}`
+      : null,
+    profile.clinicalAssessment.circulation
+      ? `Circulation: ${profile.clinicalAssessment.circulation}`
+      : null,
+    profile.clinicalAssessment.injuryObservations
+      ? `Injuries: ${profile.clinicalAssessment.injuryObservations}`
+      : null,
+    profile.clinicalAssessment.symptoms
+      ? `Symptoms: ${profile.clinicalAssessment.symptoms}`
+      : null,
+  ].filter(Boolean);
+
+  if (assessmentParts.length > 0 || profile.clinicalAssessment.paramedicAssessmentNotes.trim()) {
+    entries.push({
+      fullUrl: `urn:uuid:assessment-${patientId}`,
+      resource: {
+        resourceType: 'Observation',
+        id: `assessment-${patientId}`,
+        identifier: [{ system: 'urn:f2r:hlc:timestamp', value: profile.hlcTimestamp }],
+        status: 'final',
+        code: { text: 'Prehospital Clinical Assessment' },
+        subject: { reference: `Patient/${patientId}` },
+        encounter: { reference: `Encounter/${encounterId}` },
+        effectiveDateTime: profile.updatedAt,
+        valueString: assessmentParts.join(' | ') || 'Assessment documented in notes',
+        ...(profile.clinicalAssessment.paramedicAssessmentNotes.trim()
+          ? { note: [{ text: profile.clinicalAssessment.paramedicAssessmentNotes.trim() }] }
+          : {}),
+      },
+    });
+  }
+
+  for (const rec of orderedRecords) {
+    entries.push({
+      fullUrl: `urn:uuid:${rec.eventId || rec.id}`,
+      resource: buildFHIRMedicationAdministration(rec),
+    });
+  }
+
+  return {
+    resourceType: 'Bundle',
+    type: 'collection',
+    id: handoverMeta?.handoverId || `f2r-handover-${patientId}-${Date.now()}`,
+    meta: {
+      lastUpdated: new Date().toISOString(),
+      tag: [
+        {
+          system: 'urn:f2r:source',
+          code: 'field-to-record-structured-handover',
+          display: 'F2R Structured Prehospital Clinical Handover',
+        },
+      ],
+    },
+    entry: entries,
+  };
+}
+
+/**
+ * Generates a professional clinical handover text summary without fabricating missing fields.
+ */
+export function buildClinicalHandoverSummaryText(
+  profile: PatientClinicalProfile,
+  records: ConfirmedRecord[]
+): string {
+  const ordered = sortRecordsByHLC(records, 'asc');
+  const latestVitals = profile.vitals[0];
+  const vitalsLine = latestVitals
+    ? `BP ${latestVitals.bloodPressureSystolic ?? '--'}/${latestVitals.bloodPressureDiastolic ?? '--'} mmHg | HR ${latestVitals.heartRate ?? '--'} bpm | RR ${latestVitals.respiratoryRate ?? '--'} /min | SpO2 ${latestVitals.spo2 ?? '--'}% | Temp ${latestVitals.temperature ?? '--'}°${latestVitals.temperatureUnit} | GCS ${latestVitals.gcs ?? '--'}${latestVitals.bloodGlucose !== null ? ` | BGL ${latestVitals.bloodGlucose} mg/dL` : ''}`
+    : 'Not Recorded';
+
+  const meds = ordered.filter((r) => !r.isProcedure);
+  const procs = ordered.filter((r) => r.isProcedure);
+
+  return [
+    `=== F2R STRUCTURED EMERGENCY HANDOVER SUMMARY ===`,
+    `Patient ID: ${profile.patientId} | Status: ${profile.identification.identificationStatus}`,
+    `Name: ${displayOrUnknown(profile.identification.fullName, profile.identification.identificationStatus === 'Unidentified' ? 'Unknown (Unidentified)' : 'Unknown')} | Age: ${profile.identification.age !== null ? `${profile.identification.age} ${profile.identification.ageUnit}` : 'Unknown'} | Sex: ${displayOrUnknown(profile.identification.gender, 'Unknown')}`,
+    `Incident ID: ${displayOrUnknown(profile.emergency.incidentId)} | Emergency Type: ${displayOrUnknown(profile.emergency.emergencyType)}`,
+    `Chief Complaint: ${displayOrUnknown(profile.emergency.chiefComplaint)}`,
+    `Location: ${displayOrUnknown(profile.emergency.incidentLocation)} | MOI: ${displayOrUnknown(profile.emergency.mechanismOfInjury)}`,
+    `Latest Vitals: ${vitalsLine}`,
+    `Allergies: ${displayOrUnknown(profile.medicalHistory.knownAllergies)} | Conditions: ${displayOrUnknown(profile.medicalHistory.existingConditions)}`,
+    `Current Meds: ${displayOrUnknown(profile.medicalHistory.currentMedications)}`,
+    `Assessment: AVPU=${displayOrUnknown(profile.clinicalAssessment.consciousnessLevel, 'Unknown')} | Airway=${displayOrUnknown(profile.clinicalAssessment.airwayCondition)} | Breathing=${displayOrUnknown(profile.clinicalAssessment.breathingCondition)} | Circulation=${displayOrUnknown(profile.clinicalAssessment.circulation)}`,
+    `Medications Administered (${meds.length}): ${meds.length > 0 ? meds.map((m) => `${m.drug}${m.unit !== 'N/A' ? ` ${m.dose} ${m.unit}` : ''}${m.route !== 'N/A' ? ` ${m.route}` : ''} @ ${formatTimeHHMM(m.administeredAt)}`).join('; ') : 'None recorded'}`,
+    `Procedures Performed (${procs.length}): ${procs.length > 0 ? procs.map((p) => `${p.procedureName || p.drug} @ ${formatTimeHHMM(p.administeredAt)}`).join('; ') : 'None recorded'}`,
+    `Unit: ${displayOrUnknown(profile.paramedicDetails.ambulanceId)} | Paramedic: ${displayOrUnknown(profile.paramedicDetails.paramedicId)} | Destination: ${displayOrUnknown(profile.paramedicDetails.hospitalDestination)}`,
+    `==================================================`,
+  ].join('\n');
+}
+
+export function exportUnifiedHandoverJson(handover: UnifiedClinicalHandoverRecord): void {
+  const jsonStr = JSON.stringify(handover.fhirBundle, null, 2);
+  const blob = new Blob([jsonStr], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `f2r-handover-${handover.patientId}-${handover.incidentId}.json`;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
 }

@@ -80,6 +80,8 @@ export interface ExtractedNERResult extends ExtractedRecord {
 
 export type SyncStatus = 'PENDING' | 'SYNCED';
 
+export type DataProvenanceSource = 'ai-extracted' | 'manual' | 'human-verified';
+
 export interface PatientEncounter {
   id: string;
   encounterId: string;
@@ -89,6 +91,184 @@ export interface PatientEncounter {
   createdAt: string;
   updatedAt: string;
   status: 'active' | 'reconciled';
+}
+
+export interface PatientIdentification {
+  patientId: string;
+  fullName: string;
+  age: number | null;
+  ageUnit: 'years' | 'months';
+  gender: 'Male' | 'Female' | 'Other' | 'Unknown' | '';
+  dateOfBirth: string;
+  identificationStatus: 'Identified' | 'Unidentified';
+}
+
+export interface EmergencyDetails {
+  incidentId: string;
+  emergencyType: string;
+  chiefComplaint: string;
+  incidentLocation: string;
+  incidentDateTime: string;
+  mechanismOfInjury: string;
+}
+
+export interface VitalSignObservation {
+  id: string;
+  recordedAt: string;
+  hlcTimestamp: string;
+  bloodPressureSystolic: number | null;
+  bloodPressureDiastolic: number | null;
+  heartRate: number | null;
+  respiratoryRate: number | null;
+  spo2: number | null;
+  temperature: number | null;
+  temperatureUnit: 'C' | 'F';
+  gcs: number | null;
+  bloodGlucose: number | null;
+  recordedBy?: string;
+  source: DataProvenanceSource;
+}
+
+export interface MedicalHistoryInfo {
+  knownAllergies: string;
+  existingConditions: string;
+  currentMedications: string;
+  relevantHistory: string;
+}
+
+export interface ClinicalAssessmentInfo {
+  consciousnessLevel: 'Alert' | 'Voice' | 'Pain' | 'Unresponsive' | 'Confused' | 'Unknown' | '';
+  airwayCondition: string;
+  breathingCondition: string;
+  circulation: string;
+  injuryObservations: string;
+  symptoms: string;
+  paramedicAssessmentNotes: string;
+}
+
+export interface ParamedicHandoverDetails {
+  paramedicId: string;
+  ambulanceId: string;
+  hospitalDestination: string;
+  handoverTime: string;
+  additionalHandoverNotes: string;
+}
+
+export interface PatientClinicalProfile {
+  patientId: string;
+  encounterId: string;
+  identification: PatientIdentification;
+  emergency: EmergencyDetails;
+  vitals: VitalSignObservation[];
+  medicalHistory: MedicalHistoryInfo;
+  clinicalAssessment: ClinicalAssessmentInfo;
+  paramedicDetails: ParamedicHandoverDetails;
+  verifiedByParamedic: boolean;
+  verifiedAt?: string;
+  updatedAt: string;
+  hlcTimestamp: string;
+}
+
+export interface ProvenanceSummary {
+  aiExtractedCount: number;
+  manualCount: number;
+  humanVerifiedCount: number;
+  notes: string[];
+}
+
+export type HandoverLifecycleStatus =
+  | 'DRAFT'
+  | 'SUBMITTED'
+  | 'RECONCILED'
+  | 'ACKNOWLEDGED';
+
+export interface UnifiedClinicalHandoverRecord {
+  handoverId: string;
+  patientId: string;
+  encounterId: string;
+  incidentId: string;
+  hlcTimestamp: string;
+  createdAt: string;
+  updatedAt: string;
+  submittedAt?: string;
+  status: HandoverLifecycleStatus;
+  edReconciled: boolean;
+  reconciledAt?: string;
+  reconciledBy?: string;
+  doctorAcknowledged: boolean;
+  acknowledgedAt?: string;
+  acknowledgedBy?: string;
+  clinicalProfile: PatientClinicalProfile;
+  verifiedRecords: ConfirmedRecord[];
+  provenanceSummary: ProvenanceSummary;
+  paramedicNarrative: string;
+  clinicalSummaryText: string;
+  fhirBundle: any;
+}
+
+export type UserRole =
+  | 'ATTENDING_DOCTOR'
+  | 'ED_PHYSICIAN'
+  | 'RESIDENT_DOCTOR'
+  | 'TRIAGE_NURSE'
+  | 'PARAMEDIC'
+  | 'ADMIN_CLERK';
+
+export interface AuthenticatedClinician {
+  userId: string;
+  displayName: string;
+  role: UserRole;
+  authenticatedAt: string;
+  sessionType: 'local-demo-auth';
+}
+
+export type QRTokenStatus = 'ACTIVE' | 'REVOKED' | 'EXPIRED';
+
+export interface QRTokenRecord {
+  tokenHash: string;
+  tokenId: string;
+  handoverId: string;
+  patientId: string;
+  incidentId: string;
+  hospitalName: string;
+  qrPayloadUrl: string;
+  status: QRTokenStatus;
+  createdAt: string;
+  expiresAt: string;
+  createdBy: string;
+  createdByRole: UserRole;
+  hlcTimestamp: string;
+  revokedAt?: string;
+  revokedBy?: string;
+  revocationReason?: string;
+  accessCount: number;
+  lastAccessedAt?: string;
+}
+
+export type QRAccessOutcome =
+  | 'GRANTED'
+  | 'DENIED_UNAUTHENTICATED'
+  | 'DENIED_UNAUTHORIZED_ROLE'
+  | 'DENIED_EXPIRED'
+  | 'DENIED_REVOKED'
+  | 'DENIED_INVALID_TOKEN'
+  | 'DENIED_UNRECONCILED'
+  | 'QR_GENERATED'
+  | 'QR_REVOKED'
+  | 'QR_REGENERATED'
+  | 'HANDOVER_ACKNOWLEDGED';
+
+export interface QRAccessLogEntry {
+  id?: number;
+  tokenId: string;
+  handoverId: string;
+  patientId: string;
+  accessedAt: string;
+  outcome: QRAccessOutcome;
+  actorId: string;
+  actorName: string;
+  actorRole: UserRole | 'ANONYMOUS';
+  detail: string;
 }
 
 export interface ConfirmedRecord {
@@ -117,6 +297,9 @@ export interface ConfirmedRecord {
   isProcedure?: boolean;
   procedureName?: string | null;
   additionalDetails?: string;
+  extractionSource?: 'ai-ner' | 'fallback-parser' | 'manual';
+  verifiedByParamedic?: boolean;
+  verifiedAt?: string;
   syncStatus?: SyncStatus;
   edReconciled?: boolean;
   isReconciled?: boolean;
@@ -143,4 +326,5 @@ export interface AmbulanceTelemetryEvent {
   record: ConfirmedRecord;
   fhirJson: any;
   receivedAt: string;
+  handoverRecord?: UnifiedClinicalHandoverRecord;
 }

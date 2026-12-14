@@ -1,8 +1,15 @@
-import type { ConfirmedRecord, AmbulanceTelemetryEvent } from './types';
+import type {
+  ConfirmedRecord,
+  AmbulanceTelemetryEvent,
+  UnifiedClinicalHandoverRecord,
+} from './types';
 import { buildFHIRMedicationAdministration } from './fhir';
 import { computeDeterministicEventIdSync, nextHLCTimestamp } from './hlc';
 
 const BROADCAST_CHANNEL_NAME = 'f2r_hospital_ed_feed';
+
+const inProcessTelemetryListeners = new Set<(event: AmbulanceTelemetryEvent) => void>();
+const inProcessHandoverListeners = new Set<(handover: UnifiedClinicalHandoverRecord) => void>();
 
 let broadcastChannel: BroadcastChannel | null = null;
 if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
@@ -41,9 +48,126 @@ export function broadcastConfirmedMedication(record: ConfirmedRecord): Ambulance
         console.warn('Failed to post to BroadcastChannel:', e);
       }
     }
+  } else {
+    inProcessTelemetryListeners.forEach((fn) => fn(event));
   }
 
   return event;
+}
+
+/**
+ * Broadcasts a complete UnifiedClinicalHandoverRecord from Paramedic View to Hospital ED View.
+ */
+export function broadcastClinicalHandover(handover: UnifiedClinicalHandoverRecord): AmbulanceTelemetryEvent {
+  const latestRec = handover.verifiedRecords[0];
+  const fallbackRecord: ConfirmedRecord = latestRec || {
+    id: `handover-alert-${handover.handoverId}`,
+    eventId: handover.handoverId,
+    hlcTimestamp: handover.hlcTimestamp,
+    patientId: handover.patientId,
+    encounterId: handover.encounterId,
+    patientLabel:
+      handover.clinicalProfile.identification.fullName.trim() || handover.patientId,
+    unitInfo: handover.clinicalProfile.paramedicDetails.ambulanceId || 'MEDIC-04 · ALS Rescue',
+    intervention:
+      handover.clinicalProfile.emergency.chiefComplaint.trim() ||
+      handover.clinicalProfile.emergency.emergencyType.trim() ||
+      'Structured Clinical Handover',
+    drug:
+      handover.clinicalProfile.emergency.chiefComplaint.trim() ||
+      'Structured Clinical Handover',
+    dose: 0,
+    unit: 'N/A',
+    route: 'N/A',
+    reason: handover.clinicalProfile.emergency.emergencyType.trim() || 'other medical',
+    isProcedure: true,
+    procedureName:
+      handover.clinicalProfile.emergency.chiefComplaint.trim() ||
+      'Structured Clinical Handover',
+    administeredAt: handover.submittedAt || handover.updatedAt,
+    capturedAt: handover.createdAt,
+    rawText:
+      handover.paramedicNarrative ||
+      handover.clinicalProfile.clinicalAssessment.paramedicAssessmentNotes ||
+      'Structured prehospital handover submitted',
+    previousHash: '0'.repeat(64),
+    hash: handover.handoverId,
+    timestamp: Date.now(),
+    safetyWarnings: [],
+    safetyAcknowledged: true,
+    syncStatus: 'PENDING',
+    edReconciled: handover.edReconciled,
+    isReconciled: handover.edReconciled,
+  };
+
+  const event: AmbulanceTelemetryEvent = {
+    id: handover.handoverId,
+    timestamp: Date.now(),
+    record: fallbackRecord,
+    fhirJson: handover.fhirBundle,
+    receivedAt: new Date().toISOString(),
+    handoverRecord: handover,
+  };
+
+  if (typeof window !== 'undefined') {
+    try {
+      window.dispatchEvent(new CustomEvent('f2r:incoming_ambulance', { detail: event }));
+      window.dispatchEvent(new CustomEvent('f2r:handover_updated', { detail: handover }));
+    } catch {
+      // ignore
+    }
+
+    if (broadcastChannel) {
+      try {
+        broadcastChannel.postMessage({ type: 'INCOMING_AMBULANCE_UPDATE', event });
+        broadcastChannel.postMessage({ type: 'CLINICAL_HANDOVER_UPDATED', handover });
+      } catch (e) {
+        console.warn('Failed to post clinical handover to BroadcastChannel:', e);
+      }
+    }
+  } else {
+    inProcessTelemetryListeners.forEach((fn) => fn(event));
+    inProcessHandoverListeners.forEach((fn) => fn(handover));
+  }
+
+  return event;
+}
+
+/**
+ * Subscribes to handover lifecycle updates (submitted, reconciled, acknowledged) across tabs.
+ */
+export function subscribeToHandoverUpdates(
+  onHandover: (handover: UnifiedClinicalHandoverRecord) => void
+): () => void {
+  if (typeof window === 'undefined') {
+    inProcessHandoverListeners.add(onHandover);
+    return () => {
+      inProcessHandoverListeners.delete(onHandover);
+    };
+  }
+
+  const handleCustom = (e: Event) => {
+    const custom = e as CustomEvent<UnifiedClinicalHandoverRecord>;
+    if (custom.detail) onHandover(custom.detail);
+  };
+
+  const handleBroadcast = (e: MessageEvent) => {
+    if (e.data && e.data.type === 'CLINICAL_HANDOVER_UPDATED' && e.data.handover) {
+      onHandover(e.data.handover);
+    }
+  };
+
+  window.addEventListener('f2r:handover_updated', handleCustom);
+  if (broadcastChannel) {
+    broadcastChannel.addEventListener('message', handleBroadcast);
+  }
+
+  return () => {
+    window.removeEventListener('f2r:handover_updated', handleCustom);
+    if (broadcastChannel) {
+      broadcastChannel.removeEventListener('message', handleBroadcast);
+    }
+  };
 }
 
 const acknowledgedEventIds = new Set<string>();
@@ -76,7 +200,10 @@ export function acknowledgeEvent(id: string): void {
  */
 export function subscribeToHospitalFeed(onUpdate: (event: AmbulanceTelemetryEvent) => void): () => void {
   if (typeof window === 'undefined') {
-    return () => {};
+    inProcessTelemetryListeners.add(onUpdate);
+    return () => {
+      inProcessTelemetryListeners.delete(onUpdate);
+    };
   }
 
   const handleCustomEvent = (e: Event) => {

@@ -11,6 +11,12 @@ import {
   ExternalLink,
   Ambulance,
   ClipboardList,
+  UserRoundCheck,
+  User,
+  HeartPulse,
+  ChevronDown,
+  ChevronUp,
+  Plus,
 } from 'lucide-react';
 import { extractMedicationNER, initNERPipeline } from '../lib/ner';
 import { PROCEDURE_LEXICON } from '../lib/extract';
@@ -20,11 +26,21 @@ import type {
   MedRoute,
   MedReason,
   MedUnit,
+  PatientClinicalProfile,
   PatientEncounter,
 } from '../lib/types';
 import { checkSafety } from '../lib/safety';
 import { calculateRecordHash } from '../lib/chain';
-import { saveRecord, getNextPreviousHash, getEntriesByPatient, getAllRecords } from '../lib/db';
+import {
+  saveRecord,
+  getNextPreviousHash,
+  getEntriesByPatient,
+  getAllRecords,
+  getPatientClinicalProfile,
+  savePatientClinicalProfile,
+  addVitalSignObservation,
+  generateUnifiedClinicalHandover,
+} from '../lib/db';
 import { computeDeterministicEventId, nextHLCTimestamp } from '../lib/hlc';
 import { formatTimeHHMM, buildFHIRMedicationAdministration } from '../lib/fhir';
 import {
@@ -73,6 +89,7 @@ interface CaptureTabProps {
   onRecordSealed: (record: ConfirmedRecord) => void;
   onNavigateToHospital?: () => void;
   onNavigateToRunSheet?: () => void;
+  onNavigateToClinicalInfo?: () => void;
   recordCount?: number;
 }
 
@@ -81,6 +98,7 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
   onRecordSealed,
   onNavigateToHospital,
   onNavigateToRunSheet,
+  onNavigateToClinicalInfo,
   recordCount = 0,
 }) => {
   const [inputText, setInputText] = useState('');
@@ -109,6 +127,77 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
   // Sealing state
   const [isSealing, setIsSealing] = useState(false);
   const [sealedSuccess, setSealedSuccess] = useState<ConfirmedRecord | null>(null);
+
+  // Inline Patient Clinical Details state (synced with IndexedDB PatientClinicalProfile)
+  const [patientProfile, setPatientProfile] = useState<PatientClinicalProfile | null>(null);
+  const [showExtendedProfile, setShowExtendedProfile] = useState(false);
+  const [profileSaveMsg, setProfileSaveMsg] = useState<string | null>(null);
+  const [quickBpSys, setQuickBpSys] = useState('');
+  const [quickBpDia, setQuickBpDia] = useState('');
+  const [quickHr, setQuickHr] = useState('');
+  const [quickSpo2, setQuickSpo2] = useState('');
+  const [quickGcs, setQuickGcs] = useState('');
+  const [quickTemp, setQuickTemp] = useState('');
+  const [quickRr, setQuickRr] = useState('');
+
+  useEffect(() => {
+    const pid = activePatient?.id || 'PAT-001';
+    getPatientClinicalProfile(pid)
+      .then((p) => setPatientProfile(p))
+      .catch(() => undefined);
+  }, [activePatient?.id]);
+
+  const persistInlineProfile = async (next: PatientClinicalProfile, showToast = false) => {
+    setPatientProfile(next);
+    try {
+      const saved = await savePatientClinicalProfile(next);
+      setPatientProfile(saved);
+      if (showToast) {
+        setProfileSaveMsg('Patient info saved');
+        setTimeout(() => setProfileSaveMsg(null), 1600);
+      }
+    } catch (err) {
+      console.warn('Failed to save inline patient profile:', err);
+    }
+  };
+
+  const handleLogQuickVitals = async () => {
+    const pid = activePatient?.id || 'PAT-001';
+    const parseNum = (v: string) => {
+      const t = v.trim();
+      if (!t) return null;
+      const n = Number(t);
+      return Number.isFinite(n) ? n : null;
+    };
+    const obs = {
+      bloodPressureSystolic: parseNum(quickBpSys),
+      bloodPressureDiastolic: parseNum(quickBpDia),
+      heartRate: parseNum(quickHr),
+      respiratoryRate: parseNum(quickRr),
+      spo2: parseNum(quickSpo2),
+      temperature: parseNum(quickTemp),
+      temperatureUnit: 'C' as const,
+      gcs: parseNum(quickGcs),
+      bloodGlucose: null,
+      source: 'manual' as const,
+    };
+    const hasAny = Object.entries(obs).some(([k, v]) => k !== 'temperatureUnit' && k !== 'source' && v !== null);
+    if (!hasAny) return;
+    if (patientProfile) {
+      await savePatientClinicalProfile(patientProfile);
+    }
+    const updated = await addVitalSignObservation(pid, obs);
+    setPatientProfile(updated);
+    setQuickBpSys('');
+    setQuickBpDia('');
+    setQuickHr('');
+    setQuickRr('');
+    setQuickSpo2('');
+    setQuickTemp('');
+    setQuickGcs('');
+    setProfileSaveMsg('Vitals recorded');
+    setTimeout(() => setProfileSaveMsg(null), 1600);
+  };
 
   // Live incident clock tick
   useEffect(() => {
@@ -360,13 +449,32 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
         safetyWarnings,
         safetyAcknowledged,
         fhirResource,
+        extractionSource:
+          extracted?.engine === 'onnx'
+            ? 'ai-ner'
+            : extracted
+            ? 'fallback-parser'
+            : 'manual',
+        verifiedByParamedic: true,
+        verifiedAt: now.toISOString(),
         syncStatus: 'PENDING',
         edReconciled: false,
         isReconciled: false,
       };
 
+      // Ensure any inline patient clinical edits & pending quick vitals are saved & synced to ED handover
+      if (patientProfile) {
+        await savePatientClinicalProfile(patientProfile);
+      }
+      await handleLogQuickVitals();
+
       // Saves to Dexie IndexedDB and triggers real-time broadcast to Hospital ED View
-      const persistedRecord = await saveRecord(sealedRecord);
+      const persistedRecord = await saveRecord(sealedRecord, false);
+      await generateUnifiedClinicalHandover(patientId, {
+        submit: true,
+        markVerified: true,
+        broadcast: true,
+      });
       onRecordSealed(persistedRecord);
 
       // Show verified success card
@@ -419,17 +527,409 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
           </div>
         </div>
 
-        {onNavigateToRunSheet && (
-          <button
-            type="button"
-            onClick={onNavigateToRunSheet}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-teal-50 text-slate-700 hover:text-teal-800 border border-slate-200/80 text-xs font-bold tabular-nums transition-all active:scale-95 flex-shrink-0 min-h-[36px]"
-          >
-            <ClipboardList className="w-3.5 h-3.5 text-teal-600" />
-            <span>{recordCount} Logged</span>
-          </button>
-        )}
+        <div className="flex items-center gap-2 flex-shrink-0">
+          {onNavigateToClinicalInfo && (
+            <button
+              id="btn-goto-patient-clinical-info"
+              type="button"
+              onClick={onNavigateToClinicalInfo}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-teal-50 hover:bg-teal-100 text-teal-800 border border-teal-200 text-xs font-bold transition-all active:scale-95 min-h-[36px]"
+            >
+              <UserRoundCheck className="w-3.5 h-3.5 text-teal-700" />
+              <span className="hidden sm:inline">Patient Clinical Info</span>
+              <span className="sm:hidden">Patient Info</span>
+            </button>
+          )}
+          {onNavigateToRunSheet && (
+            <button
+              type="button"
+              onClick={onNavigateToRunSheet}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-teal-50 text-slate-700 hover:text-teal-800 border border-slate-200/80 text-xs font-bold tabular-nums transition-all active:scale-95 flex-shrink-0 min-h-[36px]"
+            >
+              <ClipboardList className="w-3.5 h-3.5 text-teal-600" />
+              <span>{recordCount} Logged</span>
+            </button>
+          )}
+        </div>
       </div>
+
+      {/* INLINE PARAMEDIC PATIENT DETAILS & VITALS CARD */}
+      {patientProfile && (
+        <section className="clinical-card rounded-3xl overflow-hidden">
+          <div className="px-4 sm:px-6 py-3 border-b border-slate-100 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <div className="w-7 h-7 rounded-lg bg-teal-50 text-teal-700 border border-teal-200 flex items-center justify-center">
+                <User className="w-4 h-4" />
+              </div>
+              <div>
+                <h2 className="font-display text-sm sm:text-base font-bold text-slate-900">
+                  Patient Details &amp; Vitals
+                </h2>
+                <p className="text-[11px] text-slate-500">
+                  Name, age, complaint, allergies &amp; vitals sent to ER and embedded in Patient QR
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
+              {profileSaveMsg && (
+                <span className="text-[11px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 rounded-full">
+                  {profileSaveMsg} ✓
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={() => setShowExtendedProfile((p) => !p)}
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-white hover:bg-slate-100 border border-slate-200 text-xs font-bold text-slate-700 min-h-[34px]"
+              >
+                <span>{showExtendedProfile ? 'Fewer Details' : 'History & Assessment'}</span>
+                {showExtendedProfile ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+              </button>
+            </div>
+          </div>
+
+          <div className="p-4 sm:p-5 space-y-3.5">
+            <div className="grid grid-cols-2 sm:grid-cols-6 gap-2.5">
+              <div className="col-span-2">
+                <label htmlFor="quick-patient-name" className="text-[10px] font-bold text-slate-600 uppercase tracking-wider block mb-1">
+                  Patient Name
+                </label>
+                <input
+                  id="quick-patient-name"
+                  type="text"
+                  value={patientProfile.identification.fullName}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setPatientProfile({
+                      ...patientProfile,
+                      identification: {
+                        ...patientProfile.identification,
+                        fullName: val,
+                        identificationStatus: val.trim() ? 'Identified' : 'Unidentified',
+                      },
+                    });
+                  }}
+                  onBlur={() => persistInlineProfile(patientProfile, true)}
+                  placeholder="Full name (or leave blank)"
+                  className="w-full text-sm text-slate-900 bg-slate-50/80 border border-slate-200 rounded-xl px-3 py-2 focus:bg-white focus:border-teal-500 focus:outline-none min-h-[42px]"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="quick-patient-age" className="text-[10px] font-bold text-slate-600 uppercase tracking-wider block mb-1">
+                  Age (yrs)
+                </label>
+                <input
+                  id="quick-patient-age"
+                  type="number"
+                  min={0}
+                  max={130}
+                  value={patientProfile.identification.age ?? ''}
+                  onChange={(e) =>
+                    setPatientProfile({
+                      ...patientProfile,
+                      identification: {
+                        ...patientProfile.identification,
+                        age: e.target.value === '' ? null : Number(e.target.value),
+                      },
+                    })
+                  }
+                  onBlur={() => persistInlineProfile(patientProfile, true)}
+                  placeholder="Age"
+                  className="w-full text-sm font-semibold tabular-nums text-slate-900 bg-slate-50/80 border border-slate-200 rounded-xl px-3 py-2 focus:bg-white focus:border-teal-500 focus:outline-none min-h-[42px]"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="quick-patient-gender" className="text-[10px] font-bold text-slate-600 uppercase tracking-wider block mb-1">
+                  Sex / Gender
+                </label>
+                <select
+                  id="quick-patient-gender"
+                  value={patientProfile.identification.gender}
+                  onChange={(e) =>
+                    persistInlineProfile(
+                      {
+                        ...patientProfile,
+                        identification: {
+                          ...patientProfile.identification,
+                          gender: e.target.value as PatientClinicalProfile['identification']['gender'],
+                        },
+                      },
+                      true
+                    )
+                  }
+                  className="w-full text-sm text-slate-900 bg-slate-50/80 border border-slate-200 rounded-xl px-2.5 py-2 focus:bg-white focus:border-teal-500 focus:outline-none min-h-[42px]"
+                >
+                  <option value="">Unknown</option>
+                  <option value="Male">Male</option>
+                  <option value="Female">Female</option>
+                  <option value="Other">Other</option>
+                </select>
+              </div>
+
+              <div className="col-span-2 sm:col-span-1">
+                <label htmlFor="quick-chief-complaint" className="text-[10px] font-bold text-slate-600 uppercase tracking-wider block mb-1">
+                  Chief Complaint
+                </label>
+                <input
+                  id="quick-chief-complaint"
+                  type="text"
+                  value={patientProfile.emergency.chiefComplaint}
+                  onChange={(e) =>
+                    setPatientProfile({
+                      ...patientProfile,
+                      emergency: { ...patientProfile.emergency, chiefComplaint: e.target.value },
+                    })
+                  }
+                  onBlur={() => persistInlineProfile(patientProfile, true)}
+                  placeholder="e.g. Chest pain"
+                  className="w-full text-sm text-slate-900 bg-slate-50/80 border border-slate-200 rounded-xl px-3 py-2 focus:bg-white focus:border-teal-500 focus:outline-none min-h-[42px]"
+                />
+              </div>
+
+              <div className="col-span-2 sm:col-span-1">
+                <label htmlFor="quick-allergies" className="text-[10px] font-bold text-slate-600 uppercase tracking-wider block mb-1">
+                  Known Allergies
+                </label>
+                <input
+                  id="quick-allergies"
+                  type="text"
+                  value={patientProfile.medicalHistory.knownAllergies}
+                  onChange={(e) =>
+                    setPatientProfile({
+                      ...patientProfile,
+                      medicalHistory: {
+                        ...patientProfile.medicalHistory,
+                        knownAllergies: e.target.value,
+                      },
+                    })
+                  }
+                  onBlur={() => persistInlineProfile(patientProfile, true)}
+                  placeholder="e.g. Penicillin / NKDA"
+                  className="w-full text-sm text-slate-900 bg-slate-50/80 border border-slate-200 rounded-xl px-3 py-2 focus:bg-white focus:border-teal-500 focus:outline-none min-h-[42px]"
+                />
+              </div>
+            </div>
+
+            {/* Quick Vitals Strip */}
+            <div className="bg-slate-50/90 border border-slate-200/80 rounded-2xl p-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-bold text-slate-700 uppercase tracking-wider flex items-center gap-1.5">
+                  <HeartPulse className="w-3.5 h-3.5 text-rose-600" />
+                  <span>Quick Vital Signs ({patientProfile.vitals.length} recorded)</span>
+                </span>
+                {patientProfile.vitals[0] && (
+                  <span className="text-[11px] font-mono text-slate-600">
+                    Latest: BP {patientProfile.vitals[0].bloodPressureSystolic ?? '--'}/{patientProfile.vitals[0].bloodPressureDiastolic ?? '--'} · HR {patientProfile.vitals[0].heartRate ?? '--'} · SpO2 {patientProfile.vitals[0].spo2 ?? '--'}% · GCS {patientProfile.vitals[0].gcs ?? '--'}
+                  </span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-3 sm:grid-cols-8 gap-2 items-end">
+                <div className="col-span-2">
+                  <label className="text-[10px] font-semibold text-slate-500 block mb-0.5">BP (Sys/Dia)</label>
+                  <div className="flex items-center gap-1">
+                    <input
+                      type="number"
+                      placeholder="Sys"
+                      value={quickBpSys}
+                      onChange={(e) => setQuickBpSys(e.target.value)}
+                      className="w-full text-xs font-bold tabular-nums bg-white border border-slate-200 rounded-lg px-2 py-2 min-h-[38px]"
+                    />
+                    <span className="text-slate-400">/</span>
+                    <input
+                      type="number"
+                      placeholder="Dia"
+                      value={quickBpDia}
+                      onChange={(e) => setQuickBpDia(e.target.value)}
+                      className="w-full text-xs font-bold tabular-nums bg-white border border-slate-200 rounded-lg px-2 py-2 min-h-[38px]"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label className="text-[10px] font-semibold text-slate-500 block mb-0.5">HR</label>
+                  <input
+                    type="number"
+                    placeholder="bpm"
+                    value={quickHr}
+                    onChange={(e) => setQuickHr(e.target.value)}
+                    className="w-full text-xs font-bold tabular-nums bg-white border border-slate-200 rounded-lg px-2 py-2 min-h-[38px]"
+                  />
+                </div>
+                <div>
+                  <label className="text-[10px] font-semibold text-slate-500 block mb-0.5">RR</label>
+                  <input
+                    type="number"
+                    placeholder="/min"
+                    value={quickRr}
+                    onChange={(e) => setQuickRr(e.target.value)}
+                    className="w-full text-xs font-bold tabular-nums bg-white border border-slate-200 rounded-lg px-2 py-2 min-h-[38px]"
+                  />
+                </div>
+                <div>
+                  <label className="text-[10px] font-semibold text-slate-500 block mb-0.5">SpO2%</label>
+                  <input
+                    type="number"
+                    placeholder="%"
+                    value={quickSpo2}
+                    onChange={(e) => setQuickSpo2(e.target.value)}
+                    className="w-full text-xs font-bold tabular-nums bg-white border border-slate-200 rounded-lg px-2 py-2 min-h-[38px]"
+                  />
+                </div>
+                <div>
+                  <label className="text-[10px] font-semibold text-slate-500 block mb-0.5">Temp°C</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    placeholder="37.0"
+                    value={quickTemp}
+                    onChange={(e) => setQuickTemp(e.target.value)}
+                    className="w-full text-xs font-bold tabular-nums bg-white border border-slate-200 rounded-lg px-2 py-2 min-h-[38px]"
+                  />
+                </div>
+                <div>
+                  <label className="text-[10px] font-semibold text-slate-500 block mb-0.5">GCS</label>
+                  <input
+                    type="number"
+                    min={3}
+                    max={15}
+                    placeholder="15"
+                    value={quickGcs}
+                    onChange={(e) => setQuickGcs(e.target.value)}
+                    className="w-full text-xs font-bold tabular-nums bg-white border border-slate-200 rounded-lg px-2 py-2 min-h-[38px]"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={handleLogQuickVitals}
+                  className="inline-flex items-center justify-center gap-1 px-2.5 py-2 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold min-h-[38px]"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Log</span>
+                </button>
+              </div>
+            </div>
+
+            {showExtendedProfile && (
+              <div className="pt-2 border-t border-slate-200/80 grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+                <div>
+                  <label className="text-[10px] font-bold text-slate-600 uppercase block mb-1">
+                    Existing Conditions
+                  </label>
+                  <input
+                    type="text"
+                    value={patientProfile.medicalHistory.existingConditions}
+                    onChange={(e) =>
+                      setPatientProfile({
+                        ...patientProfile,
+                        medicalHistory: {
+                          ...patientProfile.medicalHistory,
+                          existingConditions: e.target.value,
+                        },
+                      })
+                    }
+                    onBlur={() => persistInlineProfile(patientProfile, true)}
+                    placeholder="e.g. Asthma, Diabetes"
+                    className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 min-h-[40px]"
+                  />
+                </div>
+                <div>
+                  <label className="text-[10px] font-bold text-slate-600 uppercase block mb-1">
+                    Current Medications
+                  </label>
+                  <input
+                    type="text"
+                    value={patientProfile.medicalHistory.currentMedications}
+                    onChange={(e) =>
+                      setPatientProfile({
+                        ...patientProfile,
+                        medicalHistory: {
+                          ...patientProfile.medicalHistory,
+                          currentMedications: e.target.value,
+                        },
+                      })
+                    }
+                    onBlur={() => persistInlineProfile(patientProfile, true)}
+                    placeholder="Home meds"
+                    className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 min-h-[40px]"
+                  />
+                </div>
+                <div>
+                  <label className="text-[10px] font-bold text-slate-600 uppercase block mb-1">
+                    Consciousness (AVPU)
+                  </label>
+                  <select
+                    value={patientProfile.clinicalAssessment.consciousnessLevel}
+                    onChange={(e) =>
+                      persistInlineProfile(
+                        {
+                          ...patientProfile,
+                          clinicalAssessment: {
+                            ...patientProfile.clinicalAssessment,
+                            consciousnessLevel: e.target.value as PatientClinicalProfile['clinicalAssessment']['consciousnessLevel'],
+                          },
+                        },
+                        true
+                      )
+                    }
+                    className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 min-h-[40px]"
+                  >
+                    <option value="">Unknown</option>
+                    <option value="Alert">Alert</option>
+                    <option value="Voice">Voice</option>
+                    <option value="Pain">Pain</option>
+                    <option value="Unresponsive">Unresponsive</option>
+                    <option value="Confused">Confused</option>
+                  </select>
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="text-[10px] font-bold text-slate-600 uppercase block mb-1">
+                    Paramedic Assessment Notes
+                  </label>
+                  <input
+                    type="text"
+                    value={patientProfile.clinicalAssessment.paramedicAssessmentNotes}
+                    onChange={(e) =>
+                      setPatientProfile({
+                        ...patientProfile,
+                        clinicalAssessment: {
+                          ...patientProfile.clinicalAssessment,
+                          paramedicAssessmentNotes: e.target.value,
+                        },
+                      })
+                    }
+                    onBlur={() => persistInlineProfile(patientProfile, true)}
+                    placeholder="Scene findings, injury observations, clinical notes..."
+                    className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 min-h-[40px]"
+                  />
+                </div>
+                <div>
+                  <label className="text-[10px] font-bold text-slate-600 uppercase block mb-1">
+                    Paramedic ID
+                  </label>
+                  <input
+                    type="text"
+                    value={patientProfile.paramedicDetails.paramedicId}
+                    onChange={(e) =>
+                      setPatientProfile({
+                        ...patientProfile,
+                        paramedicDetails: {
+                          ...patientProfile.paramedicDetails,
+                          paramedicId: e.target.value,
+                        },
+                      })
+                    }
+                    onBlur={() => persistInlineProfile(patientProfile, true)}
+                    placeholder="e.g. PM-0412"
+                    className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 min-h-[40px]"
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+        </section>
+      )}
 
       {/* CONFIRMATION BANNER */}
       {sealedSuccess && (
