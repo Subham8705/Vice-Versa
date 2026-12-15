@@ -1,4 +1,5 @@
 import QRCode from 'qrcode';
+import { deflateRaw, inflateRaw } from 'pako';
 import {
   acknowledgeHandoverByDoctor,
   getDB,
@@ -32,7 +33,16 @@ export const DOCTOR_RECORD_ALLOWED_ROLES: ReadonlyArray<UserRole> = [
 export const QR_ADMIN_ALLOWED_ROLES: ReadonlyArray<UserRole> = [
   'ED_PHYSICIAN',
   'ATTENDING_DOCTOR',
+  'PARAMEDIC',
 ];
+
+export const DEFAULT_PARAMEDIC_ACTOR: AuthenticatedClinician = {
+  userId: 'PM-001',
+  displayName: 'Paramedic Unit · ALS Rescue',
+  role: 'PARAMEDIC',
+  authenticatedAt: new Date().toISOString(),
+  sessionType: 'local-demo-auth',
+};
 
 export const HANDOVER_ACK_ALLOWED_ROLES: ReadonlyArray<UserRole> = [
   'ATTENDING_DOCTOR',
@@ -133,93 +143,907 @@ function base64UrlToBytes(b64url: string): Uint8Array {
   return bytes;
 }
 
+function toExactArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  const ab = new ArrayBuffer(bytes.byteLength);
+  new Uint8Array(ab).set(bytes);
+  return ab;
+}
+
 /**
- * Encodes a complete patient handover snapshot into a compact, self-contained URL-safe token (`p_...`)
- * so scanning the QR on a separate phone (with empty IndexedDB) immediately renders all patient details.
+ * Documented Schema v2 for compact Emergency Handover QR payloads.
+ * Strictly prioritizes critical ambulance-to-ED fields and omits empty/null values,
+ * lengthy medical history, long-term medication lists, FHIR structures, and UI/debug metadata.
+ */
+export const COMPACT_EMERGENCY_QR_SCHEMA = {
+  version: 2,
+  fields: {
+    v: 'Schema version (2)',
+    pid: 'Patient ID',
+    iid: 'Incident ID',
+    id: '{ n: Name, a: Age, au: "m" if months, g: Sex ("M"|"F"|"O"), s: 1 if Identified }',
+    em: '{ c: Chief complaint, p: Presenting condition, m: MOI, t: Incident time }',
+    vs: '[{ t: Time, s: BP Sys, d: BP Dia, h: HR, r: RR, o: SpO2, tp: Temp, tu: "F", g: GCS }]',
+    as: '{ c: AVPU, a: Airway, b: Breathing, r: Circulation, f: Primary findings, o: Clinical observations }',
+    ks: '{ al: Pre-existing critical allergy status, hx: Pre-existing critical condition } (omitted if empty)',
+    tx: '[{ n: Drug, ds: Dosage, u: Unit, rt: Route, t: Admin time }]',
+    pr: '[{ n: Procedure, t: Procedure time }]',
+    hd: '{ hid: Handover ID, tid: Token ID, p: Paramedic ID, u: Unit ID, d: Hospital, t: Handover time, v: "P"|"R"|"A", exp: Expiry }',
+  },
+} as const;
+
+export interface QRPayloadSizeMetrics {
+  unoptimizedJsonBytes: number;
+  compactJsonBytes: number;
+  compressedBytes: number;
+  encryptedPayloadBytes: number;
+  compressionApplied: boolean;
+  savingsVsUnoptimizedPct: number;
+}
+
+const QR_CRYPTO_MAGIC = 0xf2;
+const QR_CRYPTO_VERSION_BITS = 0x04; // schema v2 shifted left by 1
+const QR_FLAG_DEFLATED = 0x01;
+const QR_KEY_STORAGE_KEY = 'f2r_provisioned_aes256_qr_key_v1';
+
+let provisionedAesKeyBytes: Uint8Array | null = null;
+let autoProvisionDisabled = false;
+
+function requireWebCryptoSubtle(): SubtleCrypto {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) {
+    throw new Error('Web Crypto AES-256-GCM is unavailable in this runtime.');
+  }
+  return subtle;
+}
+
+function decodeKeyMaterialInput(keyInput: Uint8Array | string): Uint8Array {
+  let bytes: Uint8Array;
+  if (typeof keyInput === 'string') {
+    const trimmed = keyInput.trim();
+    if (/^[0-9a-fA-F]{64}$/.test(trimmed)) {
+      bytes = new Uint8Array(32);
+      for (let i = 0; i < 32; i++) {
+        bytes[i] = parseInt(trimmed.slice(i * 2, i * 2 + 2), 16);
+      }
+    } else {
+      bytes = base64UrlToBytes(trimmed);
+    }
+  } else {
+    bytes = new Uint8Array(keyInput);
+  }
+  if (bytes.byteLength !== 32) {
+    throw new QRHandoverError(
+      'INVALID_TOKEN',
+      `AES-256-GCM key must be exactly 32 bytes (256 bits); received ${bytes.byteLength} bytes.`
+    );
+  }
+  return bytes;
+}
+
+/**
+ * Provisions an out-of-band 256-bit AES-GCM key on this device/runtime.
+ * Keys are stored locally in the provisioned keystore and are NEVER embedded in QR codes.
+ */
+export function provisionQRHandoverKey(keyInput: Uint8Array | string): { byteLength: number } {
+  const raw = decodeKeyMaterialInput(keyInput);
+  provisionedAesKeyBytes = raw;
+  autoProvisionDisabled = false;
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      window.localStorage.setItem(QR_KEY_STORAGE_KEY, bytesToBase64Url(raw));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+  return { byteLength: raw.byteLength };
+}
+
+/**
+ * Generates and provisions a fresh CSPRNG 256-bit key in local device storage.
+ */
+export function generateAndProvisionQRKey(): { rawKeyBase64Url: string } {
+  const raw = new Uint8Array(32);
+  globalThis.crypto.getRandomValues(raw);
+  provisionQRHandoverKey(raw);
+  return { rawKeyBase64Url: bytesToBase64Url(raw) };
+}
+
+export function clearProvisionedQRKeys(options?: { disableAutoProvision?: boolean }): void {
+  provisionedAesKeyBytes = null;
+  autoProvisionDisabled = Boolean(options?.disableAutoProvision);
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      window.localStorage.removeItem(QR_KEY_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export function hasProvisionedQRKey(): boolean {
+  if (provisionedAesKeyBytes && provisionedAesKeyBytes.byteLength === 32) return true;
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      const stored = window.localStorage.getItem(QR_KEY_STORAGE_KEY);
+      if (stored) {
+        const decoded = decodeKeyMaterialInput(stored);
+        provisionedAesKeyBytes = decoded;
+        return true;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns the local provisioned AES-256-GCM key and short SHA-256 fingerprint
+ * strictly for out-of-band device pairing UI (NEVER embedded in QR payloads).
+ */
+export async function getProvisionedQRKeySnapshot(): Promise<{
+  rawKeyBase64Url: string;
+  fingerprint: string;
+}> {
+  const bytes = getActiveProvisionedKeyBytes();
+  const rawKeyBase64Url = bytesToBase64Url(bytes);
+  const digest = await sha256(rawKeyBase64Url);
+  return {
+    rawKeyBase64Url,
+    fingerprint: digest.slice(0, 8).toUpperCase(),
+  };
+}
+
+/**
+ * Derives and provisions a 256-bit AES-GCM key from an out-of-band agency passphrase
+ * using PBKDF2-SHA256 (100,000 iterations) so paired devices/browsers can sync locally offline.
+ */
+export async function provisionQRHandoverPassphrase(
+  passphrase: string
+): Promise<{ rawKeyBase64Url: string; fingerprint: string }> {
+  const clean = passphrase.trim();
+  if (clean.length < 6) {
+    throw new QRHandoverError(
+      'INVALID_TOKEN',
+      'Agency passphrase must be at least 6 characters.'
+    );
+  }
+  const subtle = requireWebCryptoSubtle();
+  const baseKey = await subtle.importKey(
+    'raw',
+    toExactArrayBuffer(new TextEncoder().encode(clean)),
+    'PBKDF2',
+    false,
+    ['deriveBits']
+  );
+  const salt = new TextEncoder().encode('F2R-EMS-ED-PROVISION-V1');
+  const bits = await subtle.deriveBits(
+    {
+      name: 'PBKDF2',
+      salt: toExactArrayBuffer(salt),
+      iterations: 100_000,
+      hash: 'SHA-256',
+    },
+    baseKey,
+    256
+  );
+  const derived = new Uint8Array(bits);
+  provisionQRHandoverKey(derived);
+  const rawKeyBase64Url = bytesToBase64Url(derived);
+  const digest = await sha256(rawKeyBase64Url);
+  return {
+    rawKeyBase64Url,
+    fingerprint: digest.slice(0, 8).toUpperCase(),
+  };
+}
+
+function getActiveProvisionedKeyBytes(): Uint8Array {
+  if (hasProvisionedQRKey() && provisionedAesKeyBytes) {
+    return provisionedAesKeyBytes;
+  }
+  if (autoProvisionDisabled) {
+    throw new QRHandoverError(
+      'UNAUTHORIZED',
+      'AES-256-GCM decryption key is not provisioned on this device. Provision the shared EMS/ED key out-of-band before scanning or generating QRs.'
+    );
+  }
+  // Initialize a paired local device key in localStorage/memory (never embedded inside any QR)
+  const raw = new Uint8Array(32);
+  globalThis.crypto.getRandomValues(raw);
+  provisionQRHandoverKey(raw);
+  return raw;
+}
+
+function pruneEmptyValues<T>(value: T): T | undefined {
+  if (value === null || value === undefined) return undefined;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return trimmed === '' ? undefined : (trimmed as unknown as T);
+  }
+  if (Array.isArray(value)) {
+    const cleaned = value
+      .map((item) => pruneEmptyValues(item))
+      .filter((item) => item !== undefined);
+    return cleaned.length === 0 ? undefined : (cleaned as unknown as T);
+  }
+  if (typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      const cleaned = pruneEmptyValues(v);
+      if (cleaned !== undefined) {
+        out[k] = cleaned;
+      }
+    }
+    return Object.keys(out).length === 0 ? undefined : (out as unknown as T);
+  }
+  return value;
+}
+
+function encodeGenderShort(g?: string): string | undefined {
+  if (!g) return undefined;
+  if (g === 'Male') return 'M';
+  if (g === 'Female') return 'F';
+  if (g === 'Other') return 'O';
+  return g;
+}
+
+function decodeGenderShort(g?: string): PatientClinicalProfile['identification']['gender'] {
+  if (!g) return '';
+  if (g === 'M') return 'Male';
+  if (g === 'F') return 'Female';
+  if (g === 'O') return 'Other';
+  return g as PatientClinicalProfile['identification']['gender'];
+}
+
+/**
+ * Unoptimized legacy full-object baseline strictly for comparing byte size reduction
+ * before compact schema, empty pruning, and DEFLATE compression.
+ */
+function buildLegacyUnoptimizedJson(
+  handover: UnifiedClinicalHandoverRecord,
+  meta?: { tokenId?: string; hospitalName?: string; expiresAt?: string }
+): string {
+  const p = handover.clinicalProfile;
+  const full = {
+    schemaVersion: 1,
+    handoverId: handover.handoverId,
+    patientId: handover.patientId,
+    incidentId: handover.incidentId,
+    encounterId: handover.encounterId,
+    tokenId: meta?.tokenId || '',
+    hospitalName: meta?.hospitalName || p.paramedicDetails.hospitalDestination || DEFAULT_HOSPITAL_NAME,
+    expiresAt: meta?.expiresAt || '',
+    status: handover.status,
+    edReconciled: handover.edReconciled,
+    reconciledAt: handover.reconciledAt || null,
+    reconciledBy: handover.reconciledBy || null,
+    identification: { ...p.identification },
+    emergencyDetails: { ...p.emergency },
+    vitals: p.vitals.slice(0, 5),
+    medicalHistory: { ...p.medicalHistory },
+    clinicalAssessment: { ...p.clinicalAssessment },
+    paramedicDetails: { ...p.paramedicDetails },
+    verifiedRecords: handover.verifiedRecords.slice(0, 12),
+    paramedicNarrative: handover.paramedicNarrative,
+    provenanceSummary: handover.provenanceSummary,
+  };
+  return JSON.stringify(full);
+}
+
+/**
+ * Builds the pruned, emergency-only short-key JSON object (COMPACT_EMERGENCY_QR_SCHEMA).
+ * Excludes lengthy past medical history, long-term medication lists, duplicate records,
+ * empty/null fields, UI metadata, debug data, and FHIR structures.
+ * Preserves existing allergy/critical status ONLY when explicitly pre-recorded.
+ */
+export function buildCompactEmergencyPayload(
+  handover: UnifiedClinicalHandoverRecord,
+  meta?: { tokenId?: string; hospitalName?: string; expiresAt?: string }
+): Record<string, unknown> {
+  const p = handover.clinicalProfile;
+  const meds = handover.verifiedRecords.filter((r) => !r.isProcedure).slice(0, 10);
+  const procs = handover.verifiedRecords.filter((r) => r.isProcedure).slice(0, 10);
+
+  const primaryFindings = [
+    p.clinicalAssessment.injuryObservations,
+    p.clinicalAssessment.symptoms,
+  ]
+    .map((s) => (s || '').trim())
+    .filter(Boolean)
+    .join('; ');
+
+  const clinicalObs = (
+    p.clinicalAssessment.paramedicAssessmentNotes || handover.paramedicNarrative || ''
+  ).trim();
+
+  const verificationCode =
+    handover.status === 'ACKNOWLEDGED' || handover.doctorAcknowledged
+      ? 'A'
+      : handover.edReconciled || handover.status === 'RECONCILED'
+      ? 'R'
+      : 'P';
+
+  const hospitalDest =
+    meta?.hospitalName ||
+    p.paramedicDetails.hospitalDestination ||
+    DEFAULT_HOSPITAL_NAME;
+
+  const raw = {
+    v: 2,
+    pid: handover.patientId,
+    iid: handover.incidentId || p.emergency.incidentId,
+    id: {
+      n: p.identification.fullName,
+      a: p.identification.age,
+      au: p.identification.age !== null && p.identification.ageUnit === 'months' ? 'm' : undefined,
+      g: encodeGenderShort(p.identification.gender),
+      s: p.identification.identificationStatus === 'Identified' ? 1 : undefined,
+    },
+    em: {
+      c: p.emergency.chiefComplaint,
+      p: p.emergency.emergencyType,
+      m: p.emergency.mechanismOfInjury,
+      t: p.emergency.incidentDateTime,
+    },
+    vs: p.vitals.slice(0, 3).map((v) => ({
+      t: v.recordedAt,
+      s: v.bloodPressureSystolic,
+      d: v.bloodPressureDiastolic,
+      h: v.heartRate,
+      r: v.respiratoryRate,
+      o: v.spo2,
+      tp: v.temperature,
+      tu: v.temperature !== null && v.temperatureUnit === 'F' ? 'F' : undefined,
+      g: v.gcs,
+    })),
+    as: {
+      c: p.clinicalAssessment.consciousnessLevel,
+      a: p.clinicalAssessment.airwayCondition,
+      b: p.clinicalAssessment.breathingCondition,
+      r: p.clinicalAssessment.circulation,
+      f: primaryFindings,
+      o: clinicalObs,
+    },
+    // Preserve allergy / critical status ONLY if already explicitly present; never fabricate
+    ks: {
+      al: p.medicalHistory.knownAllergies,
+      hx: p.medicalHistory.existingConditions,
+    },
+    tx: meds.map((m) => ({
+      n: m.drug,
+      ds: m.unit !== 'N/A' || m.dose !== 0 ? m.dose : undefined,
+      u: m.unit !== 'N/A' ? m.unit : undefined,
+      rt: m.route !== 'N/A' ? m.route : undefined,
+      t: m.administeredAt,
+    })),
+    pr: procs.map((pr) => ({
+      n: pr.procedureName || pr.drug,
+      t: pr.administeredAt,
+    })),
+    hd: {
+      hid: handover.handoverId !== `HND-${handover.patientId}` ? handover.handoverId : undefined,
+      tid: meta?.tokenId,
+      p: p.paramedicDetails.paramedicId,
+      u: p.paramedicDetails.ambulanceId,
+      d: hospitalDest,
+      t: p.paramedicDetails.handoverTime || handover.submittedAt || handover.updatedAt,
+      v: verificationCode,
+      exp: meta?.expiresAt,
+    },
+  };
+
+  return (pruneEmptyValues(raw) || { v: 2, pid: handover.patientId }) as Record<string, unknown>;
+}
+
+function reconstructHandoverFromDecodedObject(parsed: any): DecodedHandoverQR | null {
+  if (!parsed || !parsed.pid) return null;
+  const nowIso = new Date().toISOString();
+
+  // Support v2 optimized compact schema
+  if (parsed.v === 2) {
+    const pid = String(parsed.pid);
+    const iid = parsed.iid ? String(parsed.iid) : '';
+    const vCode = parsed.hd?.v;
+    const edReconciled = vCode === 'R' || vCode === 'A';
+    const status: UnifiedClinicalHandoverRecord['status'] =
+      vCode === 'A' ? 'ACKNOWLEDGED' : vCode === 'R' ? 'RECONCILED' : 'SUBMITTED';
+
+    const vitals: VitalSignObservation[] = Array.isArray(parsed.vs)
+      ? parsed.vs.map((v: any, idx: number) => ({
+          id: `qr-vit-${idx}`,
+          recordedAt: v.t || nowIso,
+          hlcTimestamp: `${Date.now()}:0001:QR`,
+          bloodPressureSystolic: typeof v.s === 'number' ? v.s : null,
+          bloodPressureDiastolic: typeof v.d === 'number' ? v.d : null,
+          heartRate: typeof v.h === 'number' ? v.h : null,
+          respiratoryRate: typeof v.r === 'number' ? v.r : null,
+          spo2: typeof v.o === 'number' ? v.o : null,
+          temperature: typeof v.tp === 'number' ? v.tp : null,
+          temperatureUnit: v.tu === 'F' ? 'F' : 'C',
+          gcs: typeof v.g === 'number' ? v.g : null,
+          bloodGlucose: null,
+          source: 'manual' as const,
+        }))
+      : [];
+
+    const meds: ConfirmedRecord[] = Array.isArray(parsed.tx)
+      ? parsed.tx.map((t: any, idx: number) => ({
+          id: `qr-tx-${idx}`,
+          eventId: `qr-evt-${idx}`,
+          hlcTimestamp: `${new Date(t.t || nowIso).getTime()}:0001:MEDIC`,
+          patientId: pid,
+          encounterId: pid,
+          drug: t.n || 'Treatment',
+          procedureName: null,
+          isProcedure: false,
+          dose: typeof t.ds === 'number' ? t.ds : 0,
+          unit: t.u || 'N/A',
+          route: t.rt || 'N/A',
+          reason: (parsed.em?.c || 'other medical') as ConfirmedRecord['reason'],
+          administeredAt: t.t || nowIso,
+          capturedAt: t.t || nowIso,
+          rawText: '',
+          previousHash: '0'.repeat(64),
+          hash: `qr-hash-m-${idx}`,
+          timestamp: new Date(t.t || nowIso).getTime(),
+          safetyWarnings: [],
+          safetyAcknowledged: true,
+          verifiedByParamedic: true,
+          edReconciled,
+          isReconciled: edReconciled,
+          syncStatus: edReconciled ? 'SYNCED' : 'PENDING',
+        }))
+      : [];
+
+    const procs: ConfirmedRecord[] = Array.isArray(parsed.pr)
+      ? parsed.pr.map((pr: any, idx: number) => ({
+          id: `qr-pr-${idx}`,
+          eventId: `qr-evt-pr-${idx}`,
+          hlcTimestamp: `${new Date(pr.t || nowIso).getTime()}:0001:MEDIC`,
+          patientId: pid,
+          encounterId: pid,
+          drug: pr.n || 'Procedure',
+          procedureName: pr.n || 'Procedure',
+          isProcedure: true,
+          dose: 1,
+          unit: 'N/A',
+          route: 'N/A',
+          reason: (parsed.em?.c || 'other medical') as ConfirmedRecord['reason'],
+          administeredAt: pr.t || nowIso,
+          capturedAt: pr.t || nowIso,
+          rawText: '',
+          previousHash: '0'.repeat(64),
+          hash: `qr-hash-p-${idx}`,
+          timestamp: new Date(pr.t || nowIso).getTime(),
+          safetyWarnings: [],
+          safetyAcknowledged: true,
+          verifiedByParamedic: true,
+          edReconciled,
+          isReconciled: edReconciled,
+          syncStatus: edReconciled ? 'SYNCED' : 'PENDING',
+        }))
+      : [];
+
+    const verifiedRecords = [...meds, ...procs];
+    const hospDest = parsed.hd?.d || DEFAULT_HOSPITAL_NAME;
+    const notesText = parsed.as?.o || '';
+
+    const clinicalProfile: PatientClinicalProfile = {
+      patientId: pid,
+      encounterId: pid,
+      identification: {
+        patientId: pid,
+        fullName: parsed.id?.n || '',
+        age: typeof parsed.id?.a === 'number' ? parsed.id.a : null,
+        ageUnit: parsed.id?.au === 'm' ? 'months' : 'years',
+        gender: decodeGenderShort(parsed.id?.g),
+        dateOfBirth: '',
+        identificationStatus: parsed.id?.s === 1 || parsed.id?.n ? 'Identified' : 'Unidentified',
+      },
+      emergency: {
+        incidentId: iid,
+        emergencyType: parsed.em?.p || '',
+        chiefComplaint: parsed.em?.c || '',
+        incidentLocation: '',
+        incidentDateTime: parsed.em?.t || '',
+        mechanismOfInjury: parsed.em?.m || '',
+      },
+      vitals,
+      medicalHistory: {
+        // Never represent unknown/omitted as negative
+        knownAllergies: parsed.ks?.al || '',
+        existingConditions: parsed.ks?.hx || '',
+        currentMedications: '',
+        relevantHistory: '',
+      },
+      clinicalAssessment: {
+        consciousnessLevel: parsed.as?.c || '',
+        airwayCondition: parsed.as?.a || '',
+        breathingCondition: parsed.as?.b || '',
+        circulation: parsed.as?.r || '',
+        injuryObservations: parsed.as?.f || '',
+        symptoms: '',
+        paramedicAssessmentNotes: notesText,
+      },
+      paramedicDetails: {
+        paramedicId: parsed.hd?.p || '',
+        ambulanceId: parsed.hd?.u || '',
+        hospitalDestination: hospDest,
+        handoverTime: parsed.hd?.t || '',
+        additionalHandoverNotes: '',
+      },
+      verifiedByParamedic: true,
+      updatedAt: nowIso,
+      hlcTimestamp: nextHLCTimestamp(),
+    };
+
+    const handover: UnifiedClinicalHandoverRecord = {
+      handoverId: parsed.hd?.hid || `HND-${pid}`,
+      patientId: pid,
+      encounterId: pid,
+      incidentId: iid,
+      hlcTimestamp: nextHLCTimestamp(),
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      status,
+      edReconciled,
+      doctorAcknowledged: vCode === 'A',
+      clinicalProfile,
+      verifiedRecords,
+      provenanceSummary: {
+        aiExtractedCount: 0,
+        manualCount: vitals.length,
+        humanVerifiedCount: verifiedRecords.length + 1,
+        notes: [],
+      },
+      paramedicNarrative: notesText,
+      clinicalSummaryText: '',
+      fhirBundle: null,
+    };
+
+    return {
+      handover,
+      tokenId: parsed.hd?.tid || 'PORTABLE-QR',
+      hospitalName: hospDest,
+      expiresAt: parsed.hd?.exp || undefined,
+    };
+  }
+
+  // Backward-compatible support for v1 schema payloads
+  if (parsed.v !== 1) return null;
+
+  const vitals: VitalSignObservation[] = Array.isArray(parsed.vit)
+    ? parsed.vit.map((v: any, idx: number) => ({
+        id: `qr-vit-${idx}`,
+        recordedAt: v.t || nowIso,
+        hlcTimestamp: `${Date.now()}:0001:QR`,
+        bloodPressureSystolic: v.s ?? null,
+        bloodPressureDiastolic: v.d ?? null,
+        heartRate: v.hr ?? null,
+        respiratoryRate: v.rr ?? null,
+        spo2: v.sp ?? null,
+        temperature: v.tp ?? null,
+        temperatureUnit: v.tu === 'F' ? 'F' : 'C',
+        gcs: v.g ?? null,
+        bloodGlucose: v.bg ?? null,
+        source: 'manual' as const,
+      }))
+    : [];
+
+  const verifiedRecords: ConfirmedRecord[] = Array.isArray(parsed.tx)
+    ? parsed.tx.map((t: any, idx: number) => ({
+        id: `qr-tx-${idx}`,
+        eventId: `qr-evt-${idx}`,
+        hlcTimestamp: `${new Date(t.t || nowIso).getTime()}:0001:MEDIC-04`,
+        patientId: parsed.pid,
+        encounterId: parsed.eid || parsed.pid,
+        drug: t.d || 'Treatment',
+        procedureName: t.p ? t.d : null,
+        isProcedure: Boolean(t.p),
+        dose: typeof t.ds === 'number' ? t.ds : 0,
+        unit: t.u || 'N/A',
+        route: t.r || 'N/A',
+        reason: t.re || 'other medical',
+        administeredAt: t.t || nowIso,
+        capturedAt: t.t || nowIso,
+        rawText: t.raw || '',
+        additionalDetails: t.det || undefined,
+        previousHash: '0'.repeat(64),
+        hash: `qr-hash-${idx}`,
+        timestamp: new Date(t.t || nowIso).getTime(),
+        safetyWarnings: [],
+        safetyAcknowledged: true,
+        verifiedByParamedic: true,
+        edReconciled: Boolean(parsed.rec),
+        isReconciled: Boolean(parsed.rec),
+        syncStatus: parsed.rec ? 'SYNCED' : 'PENDING',
+      }))
+    : [];
+
+  const clinicalProfile: PatientClinicalProfile = {
+    patientId: parsed.pid,
+    encounterId: parsed.eid || parsed.pid,
+    identification: {
+      patientId: parsed.pid,
+      fullName: parsed.id?.n || '',
+      age: parsed.id?.a ?? null,
+      ageUnit: parsed.id?.au === 'months' ? 'months' : 'years',
+      gender: parsed.id?.g || '',
+      dateOfBirth: parsed.id?.dob || '',
+      identificationStatus: parsed.id?.st === 'Identified' ? 'Identified' : 'Unidentified',
+    },
+    emergency: {
+      incidentId: parsed.iid || '',
+      emergencyType: parsed.em?.t || '',
+      chiefComplaint: parsed.em?.cc || '',
+      incidentLocation: parsed.em?.loc || '',
+      incidentDateTime: parsed.em?.dt || '',
+      mechanismOfInjury: parsed.em?.moi || '',
+    },
+    vitals,
+    medicalHistory: {
+      knownAllergies: parsed.mh?.al || '',
+      existingConditions: parsed.mh?.ec || '',
+      currentMedications: parsed.mh?.cm || '',
+      relevantHistory: parsed.mh?.rh || '',
+    },
+    clinicalAssessment: {
+      consciousnessLevel: parsed.ca?.cl || '',
+      airwayCondition: parsed.ca?.aw || '',
+      breathingCondition: parsed.ca?.br || '',
+      circulation: parsed.ca?.ci || '',
+      injuryObservations: parsed.ca?.inj || '',
+      symptoms: parsed.ca?.sym || '',
+      paramedicAssessmentNotes: parsed.ca?.nt || '',
+    },
+    paramedicDetails: {
+      paramedicId: parsed.pm?.pid || '',
+      ambulanceId: parsed.pm?.aid || '',
+      hospitalDestination: parsed.pm?.dst || parsed.hosp || DEFAULT_HOSPITAL_NAME,
+      handoverTime: parsed.pm?.ht || '',
+      additionalHandoverNotes: parsed.pm?.nt || '',
+    },
+    verifiedByParamedic: true,
+    updatedAt: nowIso,
+    hlcTimestamp: `${Date.now()}:0001:QR`,
+  };
+
+  const handover: UnifiedClinicalHandoverRecord = {
+    handoverId: parsed.hid || `HND-${parsed.pid}`,
+    patientId: parsed.pid,
+    encounterId: parsed.eid || parsed.pid,
+    incidentId: parsed.iid || '',
+    hlcTimestamp: `${Date.now()}:0001:QR`,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    status: parsed.st || (parsed.rec ? 'RECONCILED' : 'SUBMITTED'),
+    edReconciled: Boolean(parsed.rec),
+    reconciledAt: parsed.rat || undefined,
+    reconciledBy: parsed.rby || undefined,
+    doctorAcknowledged: parsed.st === 'ACKNOWLEDGED',
+    clinicalProfile,
+    verifiedRecords,
+    provenanceSummary: {
+      aiExtractedCount: verifiedRecords.length,
+      manualCount: vitals.length,
+      humanVerifiedCount: verifiedRecords.length + 1,
+      notes: [],
+    },
+    paramedicNarrative: parsed.nar || '',
+    clinicalSummaryText: '',
+    fhirBundle: null,
+  };
+
+  return {
+    handover,
+    tokenId: parsed.tid || 'PORTABLE-QR',
+    hospitalName: parsed.hosp || DEFAULT_HOSPITAL_NAME,
+    expiresAt: parsed.exp || undefined,
+  };
+}
+
+/**
+ * Synchronously encodes an optimized emergency handover snapshot using compact JSON +
+ * pako DEFLATE when beneficial (`z_...` if deflated, `p_...` if raw JSON).
  */
 export function encodeHandoverQRPayload(
   handover: UnifiedClinicalHandoverRecord,
   meta?: { tokenId?: string; hospitalName?: string; expiresAt?: string }
 ): string {
-  const p = handover.clinicalProfile;
-  const compact = {
-    v: 1,
-    hid: handover.handoverId,
-    pid: handover.patientId,
-    iid: handover.incidentId,
-    eid: handover.encounterId,
-    tid: meta?.tokenId || '',
-    hosp: meta?.hospitalName || p.paramedicDetails.hospitalDestination || DEFAULT_HOSPITAL_NAME,
-    exp: meta?.expiresAt || '',
-    st: handover.status,
-    rec: handover.edReconciled ? 1 : 0,
-    rat: handover.reconciledAt || '',
-    rby: handover.reconciledBy || '',
-    id: {
-      n: p.identification.fullName,
-      a: p.identification.age,
-      au: p.identification.ageUnit,
-      g: p.identification.gender,
-      dob: p.identification.dateOfBirth,
-      st: p.identification.identificationStatus,
-    },
-    em: {
-      t: p.emergency.emergencyType,
-      cc: p.emergency.chiefComplaint,
-      loc: p.emergency.incidentLocation,
-      dt: p.emergency.incidentDateTime,
-      moi: p.emergency.mechanismOfInjury,
-    },
-    vit: p.vitals.slice(0, 5).map((v) => ({
-      t: v.recordedAt,
-      s: v.bloodPressureSystolic,
-      d: v.bloodPressureDiastolic,
-      hr: v.heartRate,
-      rr: v.respiratoryRate,
-      sp: v.spo2,
-      tp: v.temperature,
-      tu: v.temperatureUnit,
-      g: v.gcs,
-      bg: v.bloodGlucose,
-    })),
-    mh: {
-      al: p.medicalHistory.knownAllergies,
-      ec: p.medicalHistory.existingConditions,
-      cm: p.medicalHistory.currentMedications,
-      rh: p.medicalHistory.relevantHistory,
-    },
-    ca: {
-      cl: p.clinicalAssessment.consciousnessLevel,
-      aw: p.clinicalAssessment.airwayCondition,
-      br: p.clinicalAssessment.breathingCondition,
-      ci: p.clinicalAssessment.circulation,
-      inj: p.clinicalAssessment.injuryObservations,
-      sym: p.clinicalAssessment.symptoms,
-      nt: p.clinicalAssessment.paramedicAssessmentNotes,
-    },
-    pm: {
-      pid: p.paramedicDetails.paramedicId,
-      aid: p.paramedicDetails.ambulanceId,
-      dst: p.paramedicDetails.hospitalDestination,
-      ht: p.paramedicDetails.handoverTime,
-      nt: p.paramedicDetails.additionalHandoverNotes,
-    },
-    tx: handover.verifiedRecords.slice(0, 12).map((r) => ({
-      p: r.isProcedure ? 1 : 0,
-      d: r.isProcedure ? r.procedureName || r.drug : r.drug,
-      ds: r.dose,
-      u: r.unit,
-      r: r.route,
-      re: r.reason,
-      t: r.administeredAt,
-      det: r.additionalDetails || '',
-      raw: r.rawText,
-    })),
-    nar: handover.paramedicNarrative,
-  };
+  const compact = buildCompactEmergencyPayload(handover, meta);
+  const compactBytes = new TextEncoder().encode(JSON.stringify(compact));
+  const compressed = deflateRaw(compactBytes, { level: 9 });
+  if (compressed.length < compactBytes.length) {
+    return `z_${bytesToBase64Url(compressed)}`;
+  }
+  return `p_${bytesToBase64Url(compactBytes)}`;
+}
 
-  const jsonBytes = new TextEncoder().encode(JSON.stringify(compact));
-  return `p_${bytesToBase64Url(jsonBytes)}`;
+/**
+ * Compresses (pako DEFLATE when beneficial) and encrypts the compact emergency handover
+ * using AES-256-GCM with the device's provisioned 256-bit key (never embedded in QR).
+ * Returns `e2_<base64url>` along with measured payload size metrics.
+ */
+export async function encodeEncryptedHandoverQRPayload(
+  handover: UnifiedClinicalHandoverRecord,
+  meta?: { tokenId?: string; hospitalName?: string; expiresAt?: string }
+): Promise<{ encryptedPayload: string; metrics: QRPayloadSizeMetrics }> {
+  const subtle = requireWebCryptoSubtle();
+  const keyBytes = getActiveProvisionedKeyBytes();
+
+  const unoptimizedJson = buildLegacyUnoptimizedJson(handover, meta);
+  const unoptimizedJsonBytes = new TextEncoder().encode(unoptimizedJson).byteLength;
+
+  const compactObj = buildCompactEmergencyPayload(handover, meta);
+  const compactJson = JSON.stringify(compactObj);
+  const compactJsonBuf = new TextEncoder().encode(compactJson);
+  const compactJsonBytes = compactJsonBuf.byteLength;
+
+  const deflated = deflateRaw(compactJsonBuf, { level: 9 });
+  const compressionApplied = deflated.byteLength < compactJsonBytes;
+  const bodyBytes = compressionApplied ? deflated : compactJsonBuf;
+  const compressedBytes = bodyBytes.byteLength;
+
+  const flags = QR_CRYPTO_VERSION_BITS | (compressionApplied ? QR_FLAG_DEFLATED : 0);
+  const headerAad = new Uint8Array([QR_CRYPTO_MAGIC, flags]);
+  const iv = new Uint8Array(12);
+  globalThis.crypto.getRandomValues(iv);
+
+  const cryptoKey = await subtle.importKey(
+    'raw',
+    toExactArrayBuffer(keyBytes),
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt']
+  );
+
+  const encryptedBuf = await subtle.encrypt(
+    {
+      name: 'AES-GCM',
+      iv: toExactArrayBuffer(iv),
+      additionalData: toExactArrayBuffer(headerAad),
+      tagLength: 128,
+    },
+    cryptoKey,
+    toExactArrayBuffer(bodyBytes)
+  );
+
+  const ciphertextBytes = new Uint8Array(encryptedBuf);
+  const packet = new Uint8Array(2 + iv.byteLength + ciphertextBytes.byteLength);
+  packet[0] = QR_CRYPTO_MAGIC;
+  packet[1] = flags;
+  packet.set(iv, 2);
+  packet.set(ciphertextBytes, 14);
+
+  const encryptedPayload = `e2_${bytesToBase64Url(packet)}`;
+  const encryptedPayloadBytes = new TextEncoder().encode(encryptedPayload).byteLength;
+  const savingsVsUnoptimizedPct =
+    unoptimizedJsonBytes > 0
+      ? Math.max(
+          0,
+          Math.round(((unoptimizedJsonBytes - encryptedPayloadBytes) / unoptimizedJsonBytes) * 100)
+        )
+      : 0;
+
+  return {
+    encryptedPayload,
+    metrics: {
+      unoptimizedJsonBytes,
+      compactJsonBytes,
+      compressedBytes,
+      encryptedPayloadBytes,
+      compressionApplied,
+      savingsVsUnoptimizedPct,
+    },
+  };
+}
+
+function extractPrefixedToken(input: string, prefixes: string[]): string | null {
+  const trimmed = input.trim().replace(/^["'`]+|["'`]+$/g, '');
+  if (!trimmed) return null;
+
+  let normalized = trimmed;
+  try {
+    normalized = decodeURIComponent(trimmed);
+  } catch {
+    normalized = trimmed;
+  }
+
+  // Collapse internal whitespace that clipboard/PDF managers sometimes wrap across lines
+  const compact = normalized.replace(/[\r\n\s]+/g, '');
+
+  for (const prefix of prefixes) {
+    const directRe = new RegExp(`^${prefix}[A-Za-z0-9_-]{12,}$`);
+    if (directRe.test(compact)) return compact;
+
+    const hashRe = new RegExp(`#/(?:handover|emergency-record)/(${prefix}[A-Za-z0-9_-]{12,})`);
+    const pathRe = new RegExp(`/(?:handover|emergency-record)/(${prefix}[A-Za-z0-9_-]{12,})`);
+    const m = hashRe.exec(compact) || pathRe.exec(compact);
+    if (m) return m[1];
+  }
+
+  return null;
+}
+
+/**
+ * Decodes, verifies AES-256-GCM integrity, and decompresses (when DEFLATE flag is set)
+ * an encrypted `e2_...` QR payload using the locally provisioned key.
+ */
+export async function decodeEncryptedHandoverQRPayload(
+  input: string
+): Promise<DecodedHandoverQR | null> {
+  const encoded = extractPrefixedToken(input, ['e2_']);
+  if (!encoded) return null;
+
+  let packet: Uint8Array;
+  try {
+    packet = base64UrlToBytes(encoded.slice(3));
+  } catch {
+    throw new QRHandoverError('INVALID_TOKEN', 'Malformed encrypted QR encoding.');
+  }
+
+  // Minimum: 2-byte header + 12-byte IV + 16-byte GCM auth tag + >=2 bytes payload
+  if (packet.byteLength < 32 || packet[0] !== QR_CRYPTO_MAGIC) {
+    throw new QRHandoverError(
+      'INVALID_TOKEN',
+      'Invalid or corrupted encrypted QR packet header.'
+    );
+  }
+
+  const flags = packet[1];
+  const isDeflated = Boolean(flags & QR_FLAG_DEFLATED);
+  const headerAad = packet.slice(0, 2);
+  const iv = packet.slice(2, 14);
+  const ciphertext = packet.slice(14);
+
+  const subtle = requireWebCryptoSubtle();
+  const keyBytes = getActiveProvisionedKeyBytes();
+
+  let plaintextBytes: Uint8Array;
+  try {
+    const cryptoKey = await subtle.importKey(
+      'raw',
+      toExactArrayBuffer(keyBytes),
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['decrypt']
+    );
+    const decryptedBuf = await subtle.decrypt(
+      {
+        name: 'AES-GCM',
+        iv: toExactArrayBuffer(iv),
+        additionalData: toExactArrayBuffer(headerAad),
+        tagLength: 128,
+      },
+      cryptoKey,
+      toExactArrayBuffer(ciphertext)
+    );
+    plaintextBytes = new Uint8Array(decryptedBuf);
+  } catch {
+    throw new QRHandoverError(
+      'INVALID_TOKEN',
+      'AES-256-GCM decryption failed: QR payload was tampered with or signed with a different key.'
+    );
+  }
+
+  try {
+    const jsonBytes = isDeflated ? inflateRaw(plaintextBytes) : plaintextBytes;
+    const parsed = JSON.parse(new TextDecoder().decode(jsonBytes));
+    const reconstructed = reconstructHandoverFromDecodedObject(parsed);
+    if (!reconstructed) {
+      throw new QRHandoverError(
+        'INVALID_TOKEN',
+        'Decrypted QR payload is missing required patient handover identifiers.'
+      );
+    }
+    return reconstructed;
+  } catch (err) {
+    if (err instanceof QRHandoverError) throw err;
+    throw new QRHandoverError(
+      'INVALID_TOKEN',
+      'Decompression or JSON decoding failed for decrypted QR payload.'
+    );
+  }
 }
 
 export interface DecodedHandoverQR {
@@ -230,167 +1054,18 @@ export interface DecodedHandoverQR {
 }
 
 /**
- * Decodes a self-contained `p_...` handover QR payload (or full URL containing `#/handover/p_...`)
+ * Decodes a compressed (`z_...`) or compact JSON (`p_...`) handover QR payload
  * into a structured UnifiedClinicalHandoverRecord without requiring local IndexedDB.
  */
 export function decodeHandoverQRPayload(input: string): DecodedHandoverQR | null {
-  const trimmed = input.trim();
-  if (!trimmed) return null;
-
-  let normalized = trimmed;
-  try {
-    normalized = decodeURIComponent(trimmed);
-  } catch {
-    normalized = trimmed;
-  }
-
-  let encoded = '';
-  if (/^p_[A-Za-z0-9_-]{16,}$/.test(normalized)) {
-    encoded = normalized;
-  } else {
-    const match = /#\/(?:handover|emergency-record)\/(p_[A-Za-z0-9_-]{16,})/.exec(normalized) ||
-      /\/(?:handover|emergency-record)\/(p_[A-Za-z0-9_-]{16,})/.exec(normalized);
-    if (match) {
-      encoded = match[1];
-    }
-  }
-
+  const encoded = extractPrefixedToken(input, ['z_', 'p_']);
   if (!encoded) return null;
 
   try {
-    const bytes = base64UrlToBytes(encoded.slice(2));
-    const parsed = JSON.parse(new TextDecoder().decode(bytes)) as any;
-    if (!parsed || parsed.v !== 1 || !parsed.pid) return null;
-
-    const nowIso = new Date().toISOString();
-    const vitals: VitalSignObservation[] = Array.isArray(parsed.vit)
-      ? parsed.vit.map((v: any, idx: number) => ({
-          id: `qr-vit-${idx}`,
-          recordedAt: v.t || nowIso,
-          hlcTimestamp: `${Date.now()}:0001:QR`,
-          bloodPressureSystolic: v.s ?? null,
-          bloodPressureDiastolic: v.d ?? null,
-          heartRate: v.hr ?? null,
-          respiratoryRate: v.rr ?? null,
-          spo2: v.sp ?? null,
-          temperature: v.tp ?? null,
-          temperatureUnit: v.tu === 'F' ? 'F' : 'C',
-          gcs: v.g ?? null,
-          bloodGlucose: v.bg ?? null,
-          source: 'manual' as const,
-        }))
-      : [];
-
-    const verifiedRecords: ConfirmedRecord[] = Array.isArray(parsed.tx)
-      ? parsed.tx.map((t: any, idx: number) => ({
-          id: `qr-tx-${idx}`,
-          eventId: `qr-evt-${idx}`,
-          hlcTimestamp: `${new Date(t.t || nowIso).getTime()}:0001:MEDIC-04`,
-          patientId: parsed.pid,
-          encounterId: parsed.eid || parsed.pid,
-          drug: t.d || 'Treatment',
-          procedureName: t.p ? t.d : null,
-          isProcedure: Boolean(t.p),
-          dose: typeof t.ds === 'number' ? t.ds : 0,
-          unit: t.u || 'N/A',
-          route: t.r || 'N/A',
-          reason: t.re || 'other medical',
-          administeredAt: t.t || nowIso,
-          capturedAt: t.t || nowIso,
-          rawText: t.raw || '',
-          additionalDetails: t.det || undefined,
-          previousHash: '0'.repeat(64),
-          hash: `qr-hash-${idx}`,
-          timestamp: new Date(t.t || nowIso).getTime(),
-          safetyWarnings: [],
-          safetyAcknowledged: true,
-          verifiedByParamedic: true,
-          edReconciled: Boolean(parsed.rec),
-          isReconciled: Boolean(parsed.rec),
-          syncStatus: parsed.rec ? 'SYNCED' : 'PENDING',
-        }))
-      : [];
-
-    const clinicalProfile: PatientClinicalProfile = {
-      patientId: parsed.pid,
-      encounterId: parsed.eid || parsed.pid,
-      identification: {
-        patientId: parsed.pid,
-        fullName: parsed.id?.n || '',
-        age: parsed.id?.a ?? null,
-        ageUnit: parsed.id?.au === 'months' ? 'months' : 'years',
-        gender: parsed.id?.g || '',
-        dateOfBirth: parsed.id?.dob || '',
-        identificationStatus: parsed.id?.st === 'Identified' ? 'Identified' : 'Unidentified',
-      },
-      emergency: {
-        incidentId: parsed.iid || '',
-        emergencyType: parsed.em?.t || '',
-        chiefComplaint: parsed.em?.cc || '',
-        incidentLocation: parsed.em?.loc || '',
-        incidentDateTime: parsed.em?.dt || '',
-        mechanismOfInjury: parsed.em?.moi || '',
-      },
-      vitals,
-      medicalHistory: {
-        knownAllergies: parsed.mh?.al || '',
-        existingConditions: parsed.mh?.ec || '',
-        currentMedications: parsed.mh?.cm || '',
-        relevantHistory: parsed.mh?.rh || '',
-      },
-      clinicalAssessment: {
-        consciousnessLevel: parsed.ca?.cl || '',
-        airwayCondition: parsed.ca?.aw || '',
-        breathingCondition: parsed.ca?.br || '',
-        circulation: parsed.ca?.ci || '',
-        injuryObservations: parsed.ca?.inj || '',
-        symptoms: parsed.ca?.sym || '',
-        paramedicAssessmentNotes: parsed.ca?.nt || '',
-      },
-      paramedicDetails: {
-        paramedicId: parsed.pm?.pid || '',
-        ambulanceId: parsed.pm?.aid || '',
-        hospitalDestination: parsed.pm?.dst || parsed.hosp || DEFAULT_HOSPITAL_NAME,
-        handoverTime: parsed.pm?.ht || '',
-        additionalHandoverNotes: parsed.pm?.nt || '',
-      },
-      verifiedByParamedic: true,
-      updatedAt: nowIso,
-      hlcTimestamp: `${Date.now()}:0001:QR`,
-    };
-
-    const handover: UnifiedClinicalHandoverRecord = {
-      handoverId: parsed.hid || `HND-${parsed.pid}`,
-      patientId: parsed.pid,
-      encounterId: parsed.eid || parsed.pid,
-      incidentId: parsed.iid || '',
-      hlcTimestamp: `${Date.now()}:0001:QR`,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-      status: parsed.st || (parsed.rec ? 'RECONCILED' : 'SUBMITTED'),
-      edReconciled: Boolean(parsed.rec),
-      reconciledAt: parsed.rat || undefined,
-      reconciledBy: parsed.rby || undefined,
-      doctorAcknowledged: parsed.st === 'ACKNOWLEDGED',
-      clinicalProfile,
-      verifiedRecords,
-      provenanceSummary: {
-        aiExtractedCount: verifiedRecords.length,
-        manualCount: vitals.length,
-        humanVerifiedCount: verifiedRecords.length + 1,
-        notes: [],
-      },
-      paramedicNarrative: parsed.nar || '',
-      clinicalSummaryText: '',
-      fhirBundle: null,
-    };
-
-    return {
-      handover,
-      tokenId: parsed.tid || 'PORTABLE-QR',
-      hospitalName: parsed.hosp || DEFAULT_HOSPITAL_NAME,
-      expiresAt: parsed.exp || undefined,
-    };
+    const rawBytes = base64UrlToBytes(encoded.slice(2));
+    const jsonBytes = encoded.startsWith('z_') ? inflateRaw(rawBytes) : rawBytes;
+    const parsed = JSON.parse(new TextDecoder().decode(jsonBytes)) as any;
+    return reconstructHandoverFromDecodedObject(parsed);
   } catch {
     return null;
   }
@@ -420,7 +1095,18 @@ export function formatHandoverQRText(
   const sex = displayOrUnknown(p.identification.gender, 'Unknown');
 
   const vitalsStr = v
-    ? `BP ${v.bloodPressureSystolic ?? '--'}/${v.bloodPressureDiastolic ?? '--'} | HR ${v.heartRate ?? '--'} | RR ${v.respiratoryRate ?? '--'} | SpO2 ${v.spo2 ?? '--'}% | Temp ${v.temperature ?? '--'}°${v.temperatureUnit} | GCS ${v.gcs ?? '--'}${v.bloodGlucose !== null ? ` | BGL ${v.bloodGlucose}` : ''}`
+    ? [
+        v.bloodPressureSystolic !== null || v.bloodPressureDiastolic !== null
+          ? `BP ${v.bloodPressureSystolic ?? '--'}/${v.bloodPressureDiastolic ?? '--'}`
+          : '',
+        v.heartRate !== null ? `HR ${v.heartRate}` : '',
+        v.respiratoryRate !== null ? `RR ${v.respiratoryRate}` : '',
+        v.spo2 !== null ? `SpO2 ${v.spo2}%` : '',
+        v.temperature !== null ? `Temp ${v.temperature}°${v.temperatureUnit}` : '',
+        v.gcs !== null ? `GCS ${v.gcs}` : '',
+      ]
+        .filter(Boolean)
+        .join(' | ') || 'Not Recorded'
     : 'Not Recorded';
 
   const medsStr =
@@ -431,30 +1117,333 @@ export function formatHandoverQRText(
               `${m.drug}${m.unit !== 'N/A' ? ` ${m.dose}${m.unit}` : ''}${m.route !== 'N/A' ? ` ${m.route}` : ''} (${formatTimeHHMM(m.administeredAt)})`
           )
           .join('; ')
-      : 'None';
+      : '';
 
   const procsStr =
     procs.length > 0
       ? procs
           .map((pr) => `${pr.procedureName || pr.drug} (${formatTimeHHMM(pr.administeredAt)})`)
           .join('; ')
-      : 'None';
+      : '';
 
-  return [
+  const obsText = (
+    p.clinicalAssessment.paramedicAssessmentNotes ||
+    handover.paramedicNarrative ||
+    ''
+  ).trim();
+
+  const lines = [
     `F2R EMERGENCY HANDOVER`,
     `Patient: ${name} | Age: ${age} | Sex: ${sex}`,
-    `Patient ID: ${p.patientId} | Incident: ${displayOrUnknown(p.emergency.incidentId)}`,
-    `Chief Complaint: ${displayOrUnknown(p.emergency.chiefComplaint)}`,
-    `Emergency: ${displayOrUnknown(p.emergency.emergencyType)} | MOI: ${displayOrUnknown(p.emergency.mechanismOfInjury)}`,
-    `Allergies: ${displayOrUnknown(p.medicalHistory.knownAllergies)}`,
+    `Patient ID: ${p.patientId}${p.emergency.incidentId ? ` | Incident: ${p.emergency.incidentId}` : ''}`,
+    `Chief Complaint: ${displayOrUnknown(p.emergency.chiefComplaint)}${p.emergency.emergencyType ? ` | Condition: ${p.emergency.emergencyType}` : ''}`,
     `Vitals: ${vitalsStr}`,
-    `History: ${displayOrUnknown(p.medicalHistory.existingConditions)} | Home Meds: ${displayOrUnknown(p.medicalHistory.currentMedications)}`,
-    `Assessment: AVPU=${displayOrUnknown(p.clinicalAssessment.consciousnessLevel, 'Unknown')} | Airway=${displayOrUnknown(p.clinicalAssessment.airwayCondition)} | Breathing=${displayOrUnknown(p.clinicalAssessment.breathingCondition)} | Circ=${displayOrUnknown(p.clinicalAssessment.circulation)}`,
-    `Medications: ${medsStr}`,
-    `Procedures: ${procsStr}`,
-    `Notes: ${displayOrUnknown(p.clinicalAssessment.paramedicAssessmentNotes || handover.paramedicNarrative)}`,
-    `Unit: ${displayOrUnknown(p.paramedicDetails.ambulanceId)} | Hospital: ${hospitalName} | ED: ${handover.edReconciled ? 'RECONCILED' : handover.status}`,
-  ].join('\n');
+  ];
+
+  // Omit empty allergy/condition/history fields rather than stating negative
+  if (p.medicalHistory.knownAllergies?.trim()) {
+    lines.push(`Allergies: ${p.medicalHistory.knownAllergies.trim()}`);
+  }
+  if (p.medicalHistory.existingConditions?.trim()) {
+    lines.push(`Critical History: ${p.medicalHistory.existingConditions.trim()}`);
+  }
+
+  const assessmentParts = [
+    `AVPU=${displayOrUnknown(p.clinicalAssessment.consciousnessLevel, 'Unknown')}`,
+    p.clinicalAssessment.airwayCondition ? `Airway=${p.clinicalAssessment.airwayCondition}` : '',
+    p.clinicalAssessment.breathingCondition ? `Breathing=${p.clinicalAssessment.breathingCondition}` : '',
+    p.clinicalAssessment.circulation ? `Circ=${p.clinicalAssessment.circulation}` : '',
+  ].filter(Boolean);
+  lines.push(`Assessment: ${assessmentParts.join(' | ')}`);
+
+  if (medsStr) lines.push(`Medications: ${medsStr}`);
+  if (procsStr) lines.push(`Procedures: ${procsStr}`);
+  if (obsText) lines.push(`Notes: ${obsText}`);
+
+  const unitLabel = p.paramedicDetails.ambulanceId || p.paramedicDetails.paramedicId || 'EMS';
+  lines.push(
+    `Unit: ${unitLabel} | Hospital: ${hospitalName} | ED: ${handover.edReconciled ? 'RECONCILED' : handover.status}`
+  );
+
+  return lines.join('\n');
+}
+
+function cleanTextValue(val?: string | null): string {
+  if (!val) return '';
+  const trimmed = val.trim();
+  if (!trimmed) return '';
+  if (
+    trimmed.toLowerCase() === 'not recorded' ||
+    trimmed.toLowerCase() === 'unknown' ||
+    trimmed.toLowerCase() === 'none reported'
+  ) {
+    return trimmed.toLowerCase() === 'none reported' ? 'None reported' : '';
+  }
+  return trimmed;
+}
+
+/**
+ * Parses an offline Phone Text QR (`F2R EMERGENCY HANDOVER\n...`) back into a
+ * structured UnifiedClinicalHandoverRecord so Emergency Dept View can decode
+ * offline phone-readable QR codes cleanly without external APIs.
+ */
+export function parseHandoverQRText(rawText: string): DecodedHandoverQR | null {
+  const normalized = rawText.replace(/\r\n/g, '\n').trim();
+  if (!normalized.startsWith('F2R EMERGENCY HANDOVER')) {
+    return null;
+  }
+
+  const lines = normalized
+    .split('\n')
+    .slice(1)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  if (lines.length === 0) return null;
+
+  const kv = new Map<string, string>();
+  for (const line of lines) {
+    const colonIdx = line.indexOf(':');
+    if (colonIdx <= 0) continue;
+    const key = line.slice(0, colonIdx).trim();
+    const val = line.slice(colonIdx + 1).trim();
+    kv.set(key, val);
+  }
+
+  // Must contain at least Patient and Patient ID or Chief Complaint lines
+  if (!kv.has('Patient') || (!kv.has('Patient ID') && !kv.has('Chief Complaint'))) {
+    return null;
+  }
+
+  const nowIso = new Date().toISOString();
+  const patientParts = (kv.get('Patient') || '').split('|').map((s) => s.trim());
+  const rawName = patientParts[0] || '';
+  const isUnidentified = rawName.toLowerCase().includes('unidentified');
+  const fullName = isUnidentified ? '' : cleanTextValue(rawName);
+
+  const agePart = patientParts.find((p) => p.startsWith('Age:'))?.replace(/^Age:\s*/i, '') || '';
+  const ageMatch = /^(\d+(?:\.\d+)?)\s*(yrs?|years?|months?|mos?)?/i.exec(agePart);
+  const age = ageMatch ? Number(ageMatch[1]) : null;
+  const ageUnit: 'years' | 'months' =
+    ageMatch && ageMatch[2] && ageMatch[2].toLowerCase().startsWith('m') ? 'months' : 'years';
+
+  const sexRaw = patientParts.find((p) => p.startsWith('Sex:'))?.replace(/^Sex:\s*/i, '') || '';
+  const gender = cleanTextValue(sexRaw) as PatientClinicalProfile['identification']['gender'];
+
+  const idParts = (kv.get('Patient ID') || '').split('|').map((s) => s.trim());
+  const patientId = cleanTextValue(idParts[0]) || `PAT-QR-${Date.now()}`;
+  const incidentId = cleanTextValue(
+    idParts.find((p) => p.startsWith('Incident:'))?.replace(/^Incident:\s*/i, '')
+  );
+
+  const ccLine = kv.get('Chief Complaint') || '';
+  const ccParts = ccLine.split('|').map((s) => s.trim());
+  const chiefComplaint = cleanTextValue(ccParts[0]);
+  const ccCondition = cleanTextValue(
+    ccParts.find((p) => p.startsWith('Condition:'))?.replace(/^Condition:\s*/i, '')
+  );
+
+  const emParts = (kv.get('Emergency') || '').split('|').map((s) => s.trim());
+  const emergencyType = ccCondition || cleanTextValue(emParts[0]);
+  const mechanismOfInjury = cleanTextValue(
+    emParts.find((p) => p.startsWith('MOI:'))?.replace(/^MOI:\s*/i, '')
+  );
+
+  const knownAllergies = cleanTextValue(kv.get('Allergies'));
+
+  const vitalsLine = kv.get('Vitals') || '';
+  const vitals: VitalSignObservation[] = [];
+  if (vitalsLine && vitalsLine.toLowerCase() !== 'not recorded') {
+    const bpMatch = /BP\s+(\d{2,3})\/(\d{2,3})/i.exec(vitalsLine);
+    const hrMatch = /HR\s+(\d{2,3})/i.exec(vitalsLine);
+    const rrMatch = /RR\s+(\d{1,3})/i.exec(vitalsLine);
+    const spo2Match = /SpO2\s+(\d{2,3})%/i.exec(vitalsLine);
+    const tempMatch = /Temp\s+(\d{2,3}(?:\.\d+)?)\s*°?([CF])?/i.exec(vitalsLine);
+    const gcsMatch = /GCS\s+(\d{1,2})/i.exec(vitalsLine);
+
+    if (bpMatch || hrMatch || rrMatch || spo2Match || tempMatch || gcsMatch) {
+      vitals.push({
+        id: `qr-txt-vit-${Date.now()}`,
+        recordedAt: nowIso,
+        hlcTimestamp: nextHLCTimestamp(),
+        bloodPressureSystolic: bpMatch ? Number(bpMatch[1]) : null,
+        bloodPressureDiastolic: bpMatch ? Number(bpMatch[2]) : null,
+        heartRate: hrMatch ? Number(hrMatch[1]) : null,
+        respiratoryRate: rrMatch ? Number(rrMatch[1]) : null,
+        spo2: spo2Match ? Number(spo2Match[1]) : null,
+        temperature: tempMatch ? Number(tempMatch[1]) : null,
+        temperatureUnit: tempMatch?.[2]?.toUpperCase() === 'F' ? 'F' : 'C',
+        gcs: gcsMatch ? Number(gcsMatch[1]) : null,
+        bloodGlucose: null,
+        source: 'manual',
+      });
+    }
+  }
+
+  const histParts = (kv.get('History') || kv.get('Critical History') || '')
+    .split('|')
+    .map((s) => s.trim());
+  const existingConditions = cleanTextValue(histParts[0]);
+  const currentMedications = cleanTextValue(
+    histParts.find((p) => p.startsWith('Home Meds:'))?.replace(/^Home Meds:\s*/i, '')
+  );
+
+  const assessParts = (kv.get('Assessment') || '').split('|').map((s) => s.trim());
+  const avpuRaw = cleanTextValue(
+    assessParts.find((p) => p.startsWith('AVPU='))?.replace(/^AVPU=/i, '')
+  );
+  const airwayCondition = cleanTextValue(
+    assessParts.find((p) => p.startsWith('Airway='))?.replace(/^Airway=/i, '')
+  );
+  const breathingCondition = cleanTextValue(
+    assessParts.find((p) => p.startsWith('Breathing='))?.replace(/^Breathing=/i, '')
+  );
+  const circulation = cleanTextValue(
+    assessParts.find((p) => p.startsWith('Circ='))?.replace(/^Circ=/i, '')
+  );
+
+  const unitParts = (kv.get('Unit') || '').split('|').map((s) => s.trim());
+  const ambulanceId = cleanTextValue(unitParts[0]);
+  const hospitalDestination =
+    cleanTextValue(unitParts.find((p) => p.startsWith('Hospital:'))?.replace(/^Hospital:\s*/i, '')) ||
+    DEFAULT_HOSPITAL_NAME;
+  const edStatusRaw = cleanTextValue(
+    unitParts.find((p) => p.startsWith('ED:'))?.replace(/^ED:\s*/i, '')
+  ).toUpperCase();
+  const edReconciled = edStatusRaw === 'RECONCILED' || edStatusRaw === 'ACKNOWLEDGED';
+
+  const notes = cleanTextValue(kv.get('Notes'));
+
+  const parseTreatmentItems = (lineValue: string | undefined, isProcedure: boolean): ConfirmedRecord[] => {
+    const cleaned = cleanTextValue(lineValue);
+    if (!cleaned || cleaned.toLowerCase() === 'none') return [];
+    return cleaned
+      .split(';')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map((item, idx) => {
+        const timeMatch = /\(([^)]+)\)\s*$/.exec(item);
+        const core = timeMatch ? item.slice(0, timeMatch.index).trim() : item;
+        const doseUnitRouteMatch = /^(.+?)\s+(\d+(?:\.\d+)?)\s*(mg|mcg|g|mL|L|IU|units|L\/min|N\/A)(?:\s+([A-Za-z0-9/]+))?$/i.exec(
+          core
+        );
+
+        const drugName = doseUnitRouteMatch ? doseUnitRouteMatch[1].trim() : core;
+        const dose = doseUnitRouteMatch ? Number(doseUnitRouteMatch[2]) : isProcedure ? 1 : 0;
+        const unit = (doseUnitRouteMatch ? doseUnitRouteMatch[3] : 'N/A') as ConfirmedRecord['unit'];
+        const route = (doseUnitRouteMatch?.[4] || 'N/A') as ConfirmedRecord['route'];
+
+        return {
+          id: `qr-txt-${isProcedure ? 'proc' : 'med'}-${idx}`,
+          eventId: `qr-txt-evt-${isProcedure ? 'proc' : 'med'}-${idx}`,
+          hlcTimestamp: nextHLCTimestamp(),
+          patientId,
+          encounterId: patientId,
+          drug: drugName,
+          procedureName: isProcedure ? drugName : null,
+          isProcedure,
+          dose,
+          unit,
+          route,
+          reason: (chiefComplaint || 'other medical') as ConfirmedRecord['reason'],
+          administeredAt: nowIso,
+          capturedAt: nowIso,
+          rawText: item,
+          previousHash: '0'.repeat(64),
+          hash: `qr-txt-hash-${isProcedure ? 'p' : 'm'}-${idx}`,
+          timestamp: Date.now(),
+          safetyWarnings: [],
+          safetyAcknowledged: true,
+          extractionSource: 'manual',
+          verifiedByParamedic: true,
+          edReconciled,
+          isReconciled: edReconciled,
+          syncStatus: edReconciled ? 'SYNCED' : 'PENDING',
+        };
+      });
+  };
+
+  const meds = parseTreatmentItems(kv.get('Medications'), false);
+  const procs = parseTreatmentItems(kv.get('Procedures'), true);
+  const verifiedRecords = [...meds, ...procs];
+
+  const clinicalProfile: PatientClinicalProfile = {
+    patientId,
+    encounterId: patientId,
+    identification: {
+      patientId,
+      fullName,
+      age,
+      ageUnit,
+      gender,
+      dateOfBirth: '',
+      identificationStatus: isUnidentified ? 'Unidentified' : fullName ? 'Identified' : 'Unidentified',
+    },
+    emergency: {
+      incidentId,
+      emergencyType,
+      chiefComplaint,
+      incidentLocation: '',
+      incidentDateTime: nowIso,
+      mechanismOfInjury,
+    },
+    vitals,
+    medicalHistory: {
+      knownAllergies,
+      existingConditions,
+      currentMedications,
+      relevantHistory: '',
+    },
+    clinicalAssessment: {
+      consciousnessLevel: avpuRaw as PatientClinicalProfile['clinicalAssessment']['consciousnessLevel'],
+      airwayCondition,
+      breathingCondition,
+      circulation,
+      injuryObservations: '',
+      symptoms: '',
+      paramedicAssessmentNotes: notes,
+    },
+    paramedicDetails: {
+      paramedicId: '',
+      ambulanceId,
+      hospitalDestination,
+      handoverTime: nowIso,
+      additionalHandoverNotes: '',
+    },
+    verifiedByParamedic: true,
+    updatedAt: nowIso,
+    hlcTimestamp: nextHLCTimestamp(),
+  };
+
+  const handover: UnifiedClinicalHandoverRecord = {
+    handoverId: `HND-${patientId}`,
+    patientId,
+    encounterId: patientId,
+    incidentId,
+    hlcTimestamp: nextHLCTimestamp(),
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    status: edReconciled ? 'RECONCILED' : 'SUBMITTED',
+    edReconciled,
+    doctorAcknowledged: edStatusRaw === 'ACKNOWLEDGED',
+    clinicalProfile,
+    verifiedRecords,
+    provenanceSummary: {
+      aiExtractedCount: 0,
+      manualCount: vitals.length,
+      humanVerifiedCount: verifiedRecords.length + 1,
+      notes: ['Decoded from offline Phone Text QR'],
+    },
+    paramedicNarrative: notes,
+    clinicalSummaryText: normalized,
+    fhirBundle: null,
+  };
+
+  return {
+    handover,
+    tokenId: 'PHONE-TEXT-QR',
+    hospitalName: hospitalDestination,
+  };
 }
 
 export function buildWebHandoverQRUrl(
@@ -648,8 +1637,10 @@ export function computeEffectiveTokenStatus(
 export interface GeneratedQRResult {
   rawToken: string;
   qrPayloadUrl: string;
+  qrEncryptedPayload: string;
   qrWebHandoverUrl: string;
   qrTextPayload: string;
+  payloadMetrics: QRPayloadSizeMetrics;
   qrSvg: string;
   qrDataUrl: string;
   tokenRecord: QRTokenRecord;
@@ -665,8 +1656,8 @@ export async function renderQRGraphics(
   const qrSvg = await QRCode.toString(payload, {
     type: 'svg',
     errorCorrectionLevel,
-    margin: 2,
-    width: 280,
+    margin: 4,
+    width: 320,
     color: {
       dark: '#0F172A',
       light: '#FFFFFF',
@@ -677,8 +1668,8 @@ export async function renderQRGraphics(
   try {
     qrDataUrl = await QRCode.toDataURL(payload, {
       errorCorrectionLevel,
-      margin: 2,
-      width: 380,
+      margin: 4,
+      width: 520,
       color: {
         dark: '#0F172A',
         light: '#FFFFFF',
@@ -690,6 +1681,134 @@ export async function renderQRGraphics(
   }
 
   return { qrSvg, qrDataUrl };
+}
+
+/**
+ * Shared internal helper that reuses an existing ACTIVE QR token for a handover (unless forceNew)
+ * or issues and confirms persistence of a fresh opaque token in IndexedDB.
+ */
+async function issueOrReuseHandoverQRToken(params: {
+  handover: UnifiedClinicalHandoverRecord;
+  actor: AuthenticatedClinician;
+  hospitalName: string;
+  ttlMs: number;
+  origin?: string;
+  forceNew: boolean;
+}): Promise<GeneratedQRResult> {
+  const { handover, actor, hospitalName, ttlMs, origin, forceNew } = params;
+  const db = getDB();
+
+  // Enforce ONE active QR code per patient handover unless explicitly forced/revoked
+  if (!forceNew) {
+    const existingTokens = await getTokensForHandover(handover.handoverId);
+    const activeExisting = existingTokens.find(
+      (t) => computeEffectiveTokenStatus(t) === 'ACTIVE' && Boolean(t.qrPayloadUrl)
+    );
+    if (activeExisting) {
+      const existingRawToken = extractOpaqueTokenFromScanInput(activeExisting.qrPayloadUrl);
+      if (existingRawToken) {
+        const cleanOrigin = (
+          origin ||
+          (typeof window !== 'undefined' && window.location?.origin
+            ? window.location.origin
+            : 'https://localhost')
+        ).replace(/\/+$/, '');
+        const { encryptedPayload, metrics } = await encodeEncryptedHandoverQRPayload(handover, {
+          tokenId: activeExisting.tokenId,
+          hospitalName: activeExisting.hospitalName,
+          expiresAt: activeExisting.expiresAt,
+        });
+        const qrWebHandoverUrl = `${cleanOrigin}/#/handover/${encryptedPayload}`;
+        const qrTextPayload = formatHandoverQRText(handover, activeExisting.hospitalName);
+        const { qrSvg, qrDataUrl } = await renderQRGraphics(encryptedPayload, 'L');
+        return {
+          rawToken: existingRawToken,
+          qrPayloadUrl: activeExisting.qrPayloadUrl,
+          qrEncryptedPayload: encryptedPayload,
+          qrWebHandoverUrl,
+          qrTextPayload,
+          payloadMetrics: metrics,
+          qrSvg,
+          qrDataUrl,
+          tokenRecord: activeExisting,
+        };
+      }
+    }
+  }
+
+  const rawToken = generateOpaqueAccessToken();
+  const tokenHash = await sha256(rawToken);
+  const now = Date.now();
+  const createdAt = new Date(now).toISOString();
+  const expiresAt = new Date(now + ttlMs).toISOString();
+  const tokenId = `QR-${tokenHash.slice(0, 8).toUpperCase()}`;
+  const qrPayloadUrl = buildQRReferenceUrl(rawToken, origin);
+
+  const tokenRecord: QRTokenRecord = {
+    tokenHash,
+    tokenId,
+    handoverId: handover.handoverId,
+    patientId: handover.patientId,
+    incidentId: handover.incidentId,
+    hospitalName,
+    qrPayloadUrl,
+    status: 'ACTIVE',
+    createdAt,
+    expiresAt,
+    createdBy: actor.displayName,
+    createdByRole: actor.role,
+    hlcTimestamp: nextHLCTimestamp(now),
+    accessCount: 0,
+  };
+
+  await db.qrTokens.put(tokenRecord);
+
+  // Confirm persistence before displaying the QR
+  const confirmed = await db.qrTokens.get(tokenHash);
+  if (!confirmed || confirmed.tokenId !== tokenId) {
+    throw new QRHandoverError(
+      'INVALID_TOKEN',
+      'Unable to confirm QR token persistence in local storage.'
+    );
+  }
+
+  await recordQRAccessLog({
+    tokenId,
+    handoverId: handover.handoverId,
+    patientId: handover.patientId,
+    outcome: 'QR_GENERATED',
+    actorId: actor.userId,
+    actorName: actor.displayName,
+    actorRole: actor.role,
+    detail: `Issued opaque QR token ${tokenId} expiring at ${expiresAt}.`,
+  });
+
+  const cleanOrigin = (
+    origin ||
+    (typeof window !== 'undefined' && window.location?.origin
+      ? window.location.origin
+      : 'https://localhost')
+  ).replace(/\/+$/, '');
+  const { encryptedPayload, metrics } = await encodeEncryptedHandoverQRPayload(handover, {
+    tokenId,
+    hospitalName,
+    expiresAt,
+  });
+  const qrWebHandoverUrl = `${cleanOrigin}/#/handover/${encryptedPayload}`;
+  const qrTextPayload = formatHandoverQRText(handover, hospitalName);
+  const { qrSvg, qrDataUrl } = await renderQRGraphics(encryptedPayload, 'L');
+
+  return {
+    rawToken,
+    qrPayloadUrl,
+    qrEncryptedPayload: encryptedPayload,
+    qrWebHandoverUrl,
+    qrTextPayload,
+    payloadMetrics: metrics,
+    qrSvg,
+    qrDataUrl,
+    tokenRecord: confirmed,
+  };
 }
 
 /**
@@ -757,103 +1876,86 @@ export async function generatePatientQRToken(params: {
     );
   }
 
-  const db = getDB();
-
-  // Enforce ONE active QR code per patient handover unless explicitly forced/revoked
-  if (!forceNew) {
-    const existingTokens = await getTokensForHandover(handover.handoverId);
-    const activeExisting = existingTokens.find(
-      (t) => computeEffectiveTokenStatus(t) === 'ACTIVE' && Boolean(t.qrPayloadUrl)
-    );
-    if (activeExisting) {
-      const existingRawToken = extractOpaqueTokenFromScanInput(activeExisting.qrPayloadUrl);
-      if (existingRawToken) {
-        const qrWebHandoverUrl = buildWebHandoverQRUrl(handover, {
-          tokenId: activeExisting.tokenId,
-          hospitalName: activeExisting.hospitalName,
-          expiresAt: activeExisting.expiresAt,
-          origin,
-        });
-        const qrTextPayload = formatHandoverQRText(handover, activeExisting.hospitalName);
-        const { qrSvg, qrDataUrl } = await renderQRGraphics(qrWebHandoverUrl, 'L');
-        return {
-          rawToken: existingRawToken,
-          qrPayloadUrl: activeExisting.qrPayloadUrl,
-          qrWebHandoverUrl,
-          qrTextPayload,
-          qrSvg,
-          qrDataUrl,
-          tokenRecord: activeExisting,
-        };
-      }
-    }
-  }
-
-  const rawToken = generateOpaqueAccessToken();
-  const tokenHash = await sha256(rawToken);
-  const now = Date.now();
-  const createdAt = new Date(now).toISOString();
-  const expiresAt = new Date(now + ttlMs).toISOString();
-  const tokenId = `QR-${tokenHash.slice(0, 8).toUpperCase()}`;
-  const qrPayloadUrl = buildQRReferenceUrl(rawToken, origin);
-
-  const tokenRecord: QRTokenRecord = {
-    tokenHash,
-    tokenId,
-    handoverId: handover.handoverId,
-    patientId: handover.patientId,
-    incidentId: handover.incidentId,
+  return issueOrReuseHandoverQRToken({
+    handover,
+    actor,
     hospitalName,
-    qrPayloadUrl,
-    status: 'ACTIVE',
-    createdAt,
-    expiresAt,
-    createdBy: actor.displayName,
-    createdByRole: actor.role,
-    hlcTimestamp: nextHLCTimestamp(now),
-    accessCount: 0,
-  };
-
-  await db.qrTokens.put(tokenRecord);
-
-  // Confirm persistence before displaying the QR
-  const confirmed = await db.qrTokens.get(tokenHash);
-  if (!confirmed || confirmed.tokenId !== tokenId) {
-    throw new QRHandoverError(
-      'INVALID_TOKEN',
-      'Unable to confirm QR token persistence in local storage.'
-    );
-  }
-
-  await recordQRAccessLog({
-    tokenId,
-    handoverId: handover.handoverId,
-    patientId: handover.patientId,
-    outcome: 'QR_GENERATED',
-    actorId: actor.userId,
-    actorName: actor.displayName,
-    actorRole: actor.role,
-    detail: `Issued opaque QR token ${tokenId} expiring at ${expiresAt}.`,
-  });
-
-  const qrWebHandoverUrl = buildWebHandoverQRUrl(handover, {
-    tokenId,
-    hospitalName,
-    expiresAt,
+    ttlMs,
     origin,
+    forceNew,
   });
-  const qrTextPayload = formatHandoverQRText(handover, hospitalName);
-  const { qrSvg, qrDataUrl } = await renderQRGraphics(qrWebHandoverUrl, 'L');
+}
 
-  return {
-    rawToken,
-    qrPayloadUrl,
-    qrWebHandoverUrl,
-    qrTextPayload,
-    qrSvg,
-    qrDataUrl,
-    tokenRecord: confirmed,
-  };
+/**
+ * Paramedic View QR generator: issues/reuses the single active QR linked to a
+ * paramedic-verified clinical handover record before or after ED reconciliation.
+ */
+export async function generateParamedicPatientQRToken(params: {
+  handoverId: string;
+  actor?: AuthenticatedClinician | null;
+  hospitalName?: string;
+  ttlMs?: number;
+  origin?: string;
+  forceNew?: boolean;
+}): Promise<GeneratedQRResult> {
+  const {
+    handoverId,
+    actor = DEFAULT_PARAMEDIC_ACTOR,
+    hospitalName,
+    ttlMs = DEFAULT_QR_TTL_MS,
+    origin,
+    forceNew = false,
+  } = params;
+
+  if (!actor) {
+    throw new QRHandoverError(
+      'UNAUTHENTICATED',
+      'Paramedic credentials are required to generate a patient handover QR.'
+    );
+  }
+
+  if (!isRoleAuthorizedForQRAdmin(actor.role)) {
+    throw new QRHandoverError(
+      'UNAUTHORIZED',
+      `Role ${actor.role} is not authorized to generate a paramedic handover QR.`
+    );
+  }
+
+  const handover = await getHandoverById(handoverId);
+  if (!handover) {
+    throw new QRHandoverError(
+      'NOT_FOUND',
+      `Patient record unavailable: handover record ${handoverId} was not found.`
+    );
+  }
+
+  const isParamedicVerified =
+    Boolean(handover.clinicalProfile.verifiedByParamedic) ||
+    handover.verifiedRecords.some((r) => Boolean(r.verifiedByParamedic)) ||
+    handover.status === 'SUBMITTED' ||
+    handover.status === 'RECONCILED' ||
+    handover.status === 'ACKNOWLEDGED';
+
+  if (!isParamedicVerified) {
+    throw new QRHandoverError(
+      'UNRECONCILED',
+      'Verify patient clinical information or sign at least one intervention before generating a Patient QR.'
+    );
+  }
+
+  const resolvedHospital =
+    hospitalName ||
+    handover.clinicalProfile.paramedicDetails.hospitalDestination ||
+    DEFAULT_HOSPITAL_NAME;
+
+  return issueOrReuseHandoverQRToken({
+    handover,
+    actor,
+    hospitalName: resolvedHospital,
+    ttlMs,
+    origin,
+    forceNew,
+  });
 }
 
 /**
@@ -1198,6 +2300,243 @@ export async function doctorAcknowledgeQRHandover(params: {
   });
 
   return updated;
+}
+
+export interface EDScannedQRResult {
+  handover: UnifiedClinicalHandoverRecord;
+  sourceType: 'encrypted-qr' | 'phone-text-qr' | 'web-link-qr' | 'opaque-token-qr';
+  tokenId: string;
+  hospitalName: string;
+  expiresAt?: string;
+  verificationNote: string;
+}
+
+async function assertTokenActiveInRegistry(
+  tokenId: string,
+  expiresAt: string | undefined,
+  nowMs: number
+): Promise<void> {
+  const db = getDB();
+  const storedByTokenId = await db.qrTokens.where('tokenId').equals(tokenId).first();
+
+  if (storedByTokenId) {
+    const effectiveStatus = computeEffectiveTokenStatus(storedByTokenId, nowMs);
+    if (effectiveStatus === 'REVOKED') {
+      throw new QRHandoverError(
+        'REVOKED',
+        `Revoked QR: this patient handover QR (${storedByTokenId.tokenId}) was revoked${storedByTokenId.revokedBy ? ` by ${storedByTokenId.revokedBy}` : ''}.`
+      );
+    }
+    if (effectiveStatus === 'EXPIRED') {
+      throw new QRHandoverError(
+        'EXPIRED',
+        `Expired QR: this patient handover QR (${storedByTokenId.tokenId}) expired at ${new Date(storedByTokenId.expiresAt).toLocaleString()}.`
+      );
+    }
+  }
+
+  if (expiresAt && new Date(expiresAt).getTime() <= nowMs) {
+    throw new QRHandoverError(
+      'EXPIRED',
+      `Expired QR: this patient handover QR (${tokenId}) expired at ${new Date(expiresAt).toLocaleString()}.`
+    );
+  }
+}
+
+/**
+ * Local offline-capable ED QR resolver supporting:
+ * 1. AES-256-GCM Encrypted + DEFLATE-compressed QR payloads (`e2_...` or `#/handover/e2_...`)
+ * 2. Phone Text QR payloads (`F2R EMERGENCY HANDOVER\n...`)
+ * 3. Compact compressed/uncompressed link payloads (`z_...` / `p_...`)
+ * 4. Local IndexedDB opaque token QRs (`#/emergency-record/f2r_...`)
+ * Rejects invalid, tampered, wrong-key, malformed, expired, or revoked QR payloads with explicit errors.
+ */
+export async function resolveEDScannedQR(params: {
+  scanInput: string;
+  actor?: AuthenticatedClinician | null;
+  nowMs?: number;
+}): Promise<EDScannedQRResult> {
+  const { scanInput, actor, nowMs = Date.now() } = params;
+  const trimmed = scanInput.trim();
+
+  if (!trimmed) {
+    throw new QRHandoverError(
+      'INVALID_TOKEN',
+      'Empty QR scan: no clinical handover payload was detected.'
+    );
+  }
+
+  // 1. Primary Encrypted + Compressed Emergency QR (`e2_...` or `#/handover/e2_...`)
+  const decodedEncrypted = await decodeEncryptedHandoverQRPayload(trimmed);
+  if (decodedEncrypted) {
+    await assertTokenActiveInRegistry(
+      decodedEncrypted.tokenId,
+      decodedEncrypted.expiresAt,
+      nowMs
+    );
+    const localHandover = await getHandoverById(decodedEncrypted.handover.handoverId);
+    const resolvedHandover = localHandover || decodedEncrypted.handover;
+
+    if (actor) {
+      await recordQRAccessLog({
+        tokenId: decodedEncrypted.tokenId,
+        handoverId: resolvedHandover.handoverId,
+        patientId: resolvedHandover.patientId,
+        outcome: 'GRANTED',
+        actorId: actor.userId,
+        actorName: actor.displayName,
+        actorRole: actor.role,
+        detail: `ED decrypted AES-256-GCM QR (${decodedEncrypted.tokenId}) for ${resolvedHandover.patientId}.`,
+      });
+    }
+
+    return {
+      handover: resolvedHandover,
+      sourceType: 'encrypted-qr',
+      tokenId: decodedEncrypted.tokenId,
+      hospitalName: decodedEncrypted.hospitalName,
+      expiresAt: decodedEncrypted.expiresAt,
+      verificationNote:
+        'AES-256-GCM Verified & Decrypted · Decompressed Locally (No key embedded in QR).',
+    };
+  }
+
+  // 2. Offline Phone Text QR format
+  if (trimmed.startsWith('F2R EMERGENCY HANDOVER')) {
+    const parsed = parseHandoverQRText(trimmed);
+    if (!parsed) {
+      throw new QRHandoverError(
+        'INVALID_TOKEN',
+        'Malformed F2R Phone Text QR: patient identification or clinical handover fields are incomplete.'
+      );
+    }
+
+    if (actor) {
+      await recordQRAccessLog({
+        tokenId: parsed.tokenId,
+        handoverId: parsed.handover.handoverId,
+        patientId: parsed.handover.patientId,
+        outcome: 'GRANTED',
+        actorId: actor.userId,
+        actorName: actor.displayName,
+        actorRole: actor.role,
+        detail: `ED decoded offline Phone Text QR for ${parsed.handover.patientId}.`,
+      });
+    }
+
+    return {
+      handover: parsed.handover,
+      sourceType: 'phone-text-qr',
+      tokenId: parsed.tokenId,
+      hospitalName: parsed.hospitalName,
+      verificationNote: 'Decoded locally from Offline Phone Text QR (no external APIs).',
+    };
+  }
+
+  // 3. Compact Web Record Link QR (`z_...` / `p_...`)
+  const decodedWeb = decodeHandoverQRPayload(trimmed);
+  if (decodedWeb) {
+    await assertTokenActiveInRegistry(decodedWeb.tokenId, decodedWeb.expiresAt, nowMs);
+
+    // Prefer richer local handover record when present on the same device
+    const localHandover = await getHandoverById(decodedWeb.handover.handoverId);
+    const resolvedHandover = localHandover || decodedWeb.handover;
+
+    if (actor) {
+      await recordQRAccessLog({
+        tokenId: decodedWeb.tokenId,
+        handoverId: resolvedHandover.handoverId,
+        patientId: resolvedHandover.patientId,
+        outcome: 'GRANTED',
+        actorId: actor.userId,
+        actorName: actor.displayName,
+        actorRole: actor.role,
+        detail: `ED resolved Web Record Link QR (${decodedWeb.tokenId}) for ${resolvedHandover.patientId}.`,
+      });
+    }
+
+    return {
+      handover: resolvedHandover,
+      sourceType: 'web-link-qr',
+      tokenId: decodedWeb.tokenId,
+      hospitalName: decodedWeb.hospitalName,
+      expiresAt: decodedWeb.expiresAt,
+      verificationNote: localHandover
+        ? 'Decoded Web Record Link QR and matched local IndexedDB clinical record.'
+        : 'Decoded locally from portable Web Record Link QR payload.',
+    };
+  }
+
+  // 3. Local Opaque Token QR (`f2r_...` or `#/emergency-record/f2r_...`)
+  const rawToken = extractOpaqueTokenFromScanInput(trimmed);
+  if (rawToken) {
+    const db = getDB();
+    const tokenHash = await sha256(rawToken);
+    const tokenRecord = await db.qrTokens.get(tokenHash);
+    if (!tokenRecord) {
+      throw new QRHandoverError(
+        'INVALID_TOKEN',
+        'Invalid QR reference or offline record unavailable: token not found in local IndexedDB.'
+      );
+    }
+
+    const effectiveStatus = computeEffectiveTokenStatus(tokenRecord, nowMs);
+    if (effectiveStatus === 'REVOKED') {
+      throw new QRHandoverError(
+        'REVOKED',
+        `Revoked QR: token ${tokenRecord.tokenId} has been revoked.`
+      );
+    }
+    if (effectiveStatus === 'EXPIRED') {
+      throw new QRHandoverError(
+        'EXPIRED',
+        `Expired QR: token ${tokenRecord.tokenId} expired at ${new Date(tokenRecord.expiresAt).toLocaleString()}.`
+      );
+    }
+
+    const handover = await getHandoverById(tokenRecord.handoverId);
+    if (!handover) {
+      throw new QRHandoverError(
+        'NOT_FOUND',
+        `Patient record unavailable: linked clinical handover ${tokenRecord.handoverId} was not found.`
+      );
+    }
+
+    const accessedAt = new Date(nowMs).toISOString();
+    await db.qrTokens.put({
+      ...tokenRecord,
+      accessCount: tokenRecord.accessCount + 1,
+      lastAccessedAt: accessedAt,
+    });
+
+    if (actor) {
+      await recordQRAccessLog({
+        tokenId: tokenRecord.tokenId,
+        handoverId: handover.handoverId,
+        patientId: handover.patientId,
+        outcome: 'GRANTED',
+        actorId: actor.userId,
+        actorName: actor.displayName,
+        actorRole: actor.role,
+        detail: `ED resolved local opaque token ${tokenRecord.tokenId} for ${handover.patientId}.`,
+        accessedAt,
+      });
+    }
+
+    return {
+      handover,
+      sourceType: 'opaque-token-qr',
+      tokenId: tokenRecord.tokenId,
+      hospitalName: tokenRecord.hospitalName,
+      expiresAt: tokenRecord.expiresAt,
+      verificationNote: 'Resolved from local IndexedDB handover registry.',
+    };
+  }
+
+  throw new QRHandoverError(
+    'INVALID_TOKEN',
+    'Invalid or malformed QR code: payload is not a recognized F2R emergency patient handover QR.'
+  );
 }
 
 export const QR_ACCESS_OUTCOME_LABELS: Record<QRAccessOutcome, string> = {

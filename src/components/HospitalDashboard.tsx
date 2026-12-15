@@ -15,11 +15,8 @@ import {
   RefreshCw,
   ShieldAlert,
   Radio,
-  QrCode,
   UserRound,
   HeartPulse,
-  AlertTriangle,
-  Lock,
 } from 'lucide-react';
 import type {
   AuthenticatedClinician,
@@ -27,7 +24,6 @@ import type {
   AmbulanceTelemetryEvent,
   PatientClinicalProfile,
   PatientEncounter,
-  QRTokenRecord,
   UnifiedClinicalHandoverRecord,
 } from '../lib/types';
 import {
@@ -54,18 +50,11 @@ import {
   getPatientClinicalProfile,
   reconcileEntry,
   reconcileHandoverRecord,
+  savePatientClinicalProfile,
   saveRecord,
 } from '../lib/db';
-import {
-  computeEffectiveTokenStatus,
-  DEFAULT_HOSPITAL_NAME,
-  generatePatientQRToken,
-  getAllQRTokens,
-  revokePatientQRToken,
-  type GeneratedQRResult,
-} from '../lib/qrHandover';
 import { sortRecordsByHLC } from '../lib/hlc';
-import { PatientQRModal } from './PatientQRModal';
+import { EDQRScannerPanel } from './EDQRScannerPanel';
 
 interface HandoverExportMenuProps {
   id: string;
@@ -185,7 +174,6 @@ const HandoverExportMenu: React.FC<HandoverExportMenuProps> = ({
 
 interface HospitalDashboardProps {
   onSwitchToParamedic: () => void;
-  onOpenScannedHandover?: (webHandoverUrl: string) => void;
   incomingAlert?: AmbulanceTelemetryEvent | null;
   onAcknowledgeAlert?: () => void;
 }
@@ -200,7 +188,6 @@ const DEFAULT_ED_ACTOR: AuthenticatedClinician = {
 
 export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
   onSwitchToParamedic,
-  onOpenScannedHandover,
   incomingAlert: initialAlert,
   onAcknowledgeAlert,
 }) => {
@@ -215,13 +202,7 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
   const [currentTime, setCurrentTime] = useState(() => new Date());
   const [selectedRecordForDetail, setSelectedRecordForDetail] = useState<ConfirmedRecord | null>(null);
   const [handovers, setHandovers] = useState<UnifiedClinicalHandoverRecord[]>([]);
-  const [qrTokens, setQrTokens] = useState<QRTokenRecord[]>([]);
   const [alertClinicalProfile, setAlertClinicalProfile] = useState<PatientClinicalProfile | null>(null);
-  const [activeQRModal, setActiveQRModal] = useState<{
-    handover: UnifiedClinicalHandoverRecord;
-    qrResult: GeneratedQRResult;
-  } | null>(null);
-  const [qrError, setQrError] = useState<string | null>(null);
 
   const audioContextRef = useRef<AudioContext | null>(null);
   const soundEnabledRef = useRef(soundEnabled);
@@ -270,16 +251,14 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
 
   const refreshRecords = async () => {
     try {
-      const [data, allPatients, handoverRows, tokenRows] = await Promise.all([
+      const [data, allPatients, handoverRows] = await Promise.all([
         getAllRecords(),
         getAllPatients(),
         getAllHandoverRecords(),
-        getAllQRTokens(),
       ]);
       setRecords(data);
       setPatients(allPatients);
       setHandovers(handoverRows);
-      setQrTokens(tokenRows);
     } catch (e) {
       console.warn('Failed to fetch records in ED board:', e);
     }
@@ -426,37 +405,36 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
     }
   };
 
-  const handleGeneratePatientQR = async (handover: UnifiedClinicalHandoverRecord) => {
-    setQrError(null);
-    try {
-      const qrResult = await generatePatientQRToken({
-        handoverId: handover.handoverId,
-        actor: DEFAULT_ED_ACTOR,
-        hospitalName: handover.clinicalProfile.paramedicDetails.hospitalDestination || DEFAULT_HOSPITAL_NAME,
-      });
-      setActiveQRModal({ handover, qrResult });
+  const handleReconcileScannedHandover = async (
+    scannedHandover: UnifiedClinicalHandoverRecord
+  ): Promise<UnifiedClinicalHandoverRecord | null> => {
+    const actorLabel = `${DEFAULT_ED_ACTOR.displayName} · Trauma Bay 1`;
+    const existingReconciled = await reconcileHandoverRecord(
+      scannedHandover.handoverId,
+      actorLabel
+    );
+    if (existingReconciled) {
       await refreshRecords();
-    } catch (err) {
-      setQrError(err instanceof Error ? err.message : 'Unable to generate patient QR code.');
+      return existingReconciled;
     }
-  };
 
-  const handleRevokeActiveQR = async (tokenId: string) => {
-    const updated = await revokePatientQRToken({
-      tokenId,
-      actor: DEFAULT_ED_ACTOR,
-      reason: 'Revoked from Hospital ED Dashboard',
-    });
-    if (activeQRModal) {
-      setActiveQRModal({
-        ...activeQRModal,
-        qrResult: {
-          ...activeQRModal.qrResult,
-          tokenRecord: updated,
-        },
+    // Scanned offline from Phone Text QR or Web Link QR -> persist into local ED IndexedDB
+    await savePatientClinicalProfile(scannedHandover.clinicalProfile);
+    for (const rec of scannedHandover.verifiedRecords) {
+      await reconcileEntry({
+        ...rec,
+        edReconciled: true,
+        isReconciled: true,
+        reconciledAt: new Date().toISOString(),
+        syncStatus: 'SYNCED',
       });
     }
+    const createdOrReconciled = await ensureReconciledHandoverForPatient(
+      scannedHandover.patientId,
+      actorLabel
+    );
     await refreshRecords();
+    return createdOrReconciled;
   };
 
   const handleCopySummary = async (targetRecords: ConfirmedRecord[], feedbackKey: string) => {
@@ -987,48 +965,35 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
           </div>
         )}
 
-        {/* DEDICATED SECTION: PATIENT QR HANDOVER */}
-        <section
-          id="patient-qr-handover-section"
-          className="ed-panel rounded-3xl p-4 sm:p-7 space-y-4 select-text border border-teal-500/20"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] pb-3.5">
-            <div className="flex items-center gap-2.5">
-              <div className="w-9 h-9 rounded-xl bg-teal-500/15 border border-teal-400/30 flex items-center justify-center text-teal-300">
-                <QrCode className="w-5 h-5" />
-              </div>
+        {/* DEDICATED SECTION: SCAN PATIENT QR (ED VIEW — SCAN ONLY) */}
+        <EDQRScannerPanel
+          actor={DEFAULT_ED_ACTOR}
+          onReconcileScannedHandover={handleReconcileScannedHandover}
+        />
+
+        {/* RECEIVED STRUCTURED HANDOVERS (ACCEPT & RECONCILE — NO QR GENERATION IN ED) */}
+        {handovers.length > 0 && (
+          <section
+            id="ed-received-handovers-section"
+            className="ed-panel rounded-3xl p-4 sm:p-7 space-y-4 select-text border border-white/[0.08]"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] pb-3.5">
               <div>
                 <h3 className="font-display text-sm sm:text-base font-bold text-white tracking-wide uppercase">
-                  PATIENT QR HANDOVER
+                  RECEIVED STRUCTURED HANDOVERS
                 </h3>
                 <p className="text-xs text-slate-400">
-                  Generate the patient handover QR code after ED Accept &amp; Reconcile.
+                  Review incoming paramedic handovers and complete Accept &amp; Reconcile.
                 </p>
               </div>
+              <span className="text-xs bg-teal-500/15 text-teal-300 font-bold tabular-nums px-2.5 py-0.5 rounded-full border border-teal-500/30">
+                {handovers.length} Handover{handovers.length === 1 ? '' : 's'}
+              </span>
             </div>
-          </div>
 
-          {qrError && (
-            <div className="p-3 rounded-2xl bg-rose-500/15 border border-rose-500/40 text-rose-200 text-xs flex items-center gap-2">
-              <AlertTriangle className="w-4 h-4 text-rose-400 flex-shrink-0" />
-              <span>{qrError}</span>
-            </div>
-          )}
-
-          {handovers.length === 0 ? (
-            <div className="bg-black/30 border border-dashed border-white/[0.1] rounded-2xl p-6 text-center text-xs text-slate-400">
-              No structured patient handovers received yet. Submit a handover from Paramedic View or accept &amp; reconcile an incoming ambulance alert.
-            </div>
-          ) : (
             <div className="space-y-3">
               {handovers.map((h) => {
-                const matchingTokens = qrTokens.filter((t) => t.handoverId === h.handoverId);
-                const activeToken = matchingTokens.find(
-                  (t) => computeEffectiveTokenStatus(t) === 'ACTIVE'
-                );
-                const latestToken = matchingTokens[0];
                 const isReconciled = h.edReconciled;
-
                 return (
                   <div
                     key={h.handoverId}
@@ -1074,14 +1039,6 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                         <span>
                           Treatments: <strong className="text-slate-200">{h.verifiedRecords.length}</strong>
                         </span>
-                        {latestToken && (
-                          <span>
-                            Latest QR:{' '}
-                            <strong className="font-mono text-teal-300">
-                              {latestToken.tokenId} ({computeEffectiveTokenStatus(latestToken)})
-                            </strong>
-                          </span>
-                        )}
                       </div>
                     </div>
 
@@ -1102,35 +1059,13 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                           Accept &amp; Reconcile
                         </button>
                       )}
-
-                      <button
-                        id={`btn-generate-patient-qr-${h.patientId}`}
-                        type="button"
-                        disabled={!isReconciled}
-                        onClick={() => handleGeneratePatientQR(h)}
-                        title={
-                          isReconciled
-                            ? 'Generate unique opaque Patient QR code'
-                            : 'Complete Accept & Reconcile before generating QR'
-                        }
-                        className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-black uppercase tracking-wider min-h-[40px] transition-all ${
-                          isReconciled
-                            ? 'bg-gradient-to-r from-cyan-400 to-teal-400 hover:from-cyan-300 hover:to-teal-300 text-slate-950 shadow-lg shadow-teal-500/20 cursor-pointer active:scale-95'
-                            : 'bg-white/[0.04] text-slate-500 border border-white/[0.08] cursor-not-allowed'
-                        }`}
-                      >
-                        {isReconciled ? <QrCode className="w-4 h-4" /> : <Lock className="w-3.5 h-3.5" />}
-                        <span>
-                          {activeToken ? 'VIEW PATIENT QR' : 'GENERATE PATIENT QR'}
-                        </span>
-                      </button>
                     </div>
                   </div>
                 );
               })}
             </div>
-          )}
-        </section>
+          </section>
+        )}
 
         {/* INBOUND TREATMENT LOG */}
         <section className="ed-panel rounded-3xl p-4 sm:p-7 space-y-4 select-text">
@@ -1306,20 +1241,6 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
           )}
         </section>
       </div>
-
-      {activeQRModal && (
-        <PatientQRModal
-          isOpen={true}
-          handover={activeQRModal.handover}
-          qrResult={activeQRModal.qrResult}
-          onClose={() => setActiveQRModal(null)}
-          onRevoke={handleRevokeActiveQR}
-          onOpenScannedHandover={(webUrl) => {
-            setActiveQRModal(null);
-            onOpenScannedHandover?.(webUrl);
-          }}
-        />
-      )}
     </div>
   );
 };

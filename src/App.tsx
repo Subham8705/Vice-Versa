@@ -180,18 +180,6 @@ export function App() {
     }
   };
 
-  const handleOpenScannedHandover = (webHandoverUrl: string) => {
-    const hashIdx = webHandoverUrl.indexOf('#/');
-    if (hashIdx >= 0 && typeof window !== 'undefined') {
-      const targetHash = webHandoverUrl.slice(hashIdx);
-      window.location.hash = targetHash;
-      setScannedQrRoute(webHandoverUrl);
-    } else {
-      setScannedQrRoute(webHandoverUrl);
-    }
-    setIsSidebarOpen(false);
-  };
-
   const handleHandoverSubmitted = (handover: UnifiedClinicalHandoverRecord) => {
     void loadRecords(handover.patientId);
     setHasUnreadAlert(true);
@@ -256,7 +244,6 @@ export function App() {
         <main className="flex-1 w-full">
           <HospitalDashboard
             onSwitchToParamedic={() => handleSelectViewMode('paramedic')}
-            onOpenScannedHandover={handleOpenScannedHandover}
             incomingAlert={incomingAlert}
             onAcknowledgeAlert={handleAcknowledgeAlert}
           />

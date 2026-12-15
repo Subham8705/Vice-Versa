@@ -19,6 +19,7 @@ import {
   Clock,
   ShieldCheck,
   Mic,
+  QrCode,
 } from 'lucide-react';
 import type {
   ConfirmedRecord,
@@ -40,6 +41,14 @@ import {
   formatTimeHHMM,
 } from '../lib/fhir';
 import { sortRecordsByHLC } from '../lib/hlc';
+import {
+  DEFAULT_HOSPITAL_NAME,
+  DEFAULT_PARAMEDIC_ACTOR,
+  generateParamedicPatientQRToken,
+  revokePatientQRToken,
+  type GeneratedQRResult,
+} from '../lib/qrHandover';
+import { PatientQRModal } from './PatientQRModal';
 
 interface PatientClinicalInfoTabProps {
   activePatient: PatientEncounter | null;
@@ -102,6 +111,12 @@ export const PatientClinicalInfoTab: React.FC<PatientClinicalInfoTabProps> = ({
   const [showFhirPreview, setShowFhirPreview] = useState(false);
   const [isGenerating, setIsGenerating] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isGeneratingQR, setIsGeneratingQR] = useState(false);
+  const [qrError, setQrError] = useState<string | null>(null);
+  const [activeQRModal, setActiveQRModal] = useState<{
+    handover: UnifiedClinicalHandoverRecord;
+    qrResult: GeneratedQRResult;
+  } | null>(null);
   const [submittedBanner, setSubmittedBanner] = useState<UnifiedClinicalHandoverRecord | null>(null);
 
   // Vital sign entry state
@@ -240,6 +255,62 @@ export const PatientClinicalInfoTab: React.FC<PatientClinicalInfoTabProps> = ({
     }
   };
 
+  const handleGenerateParamedicQR = async () => {
+    if (!profile) return;
+    setQrError(null);
+    setIsGeneratingQR(true);
+    try {
+      await savePatientClinicalProfile(profile);
+      const handover = await generateUnifiedClinicalHandover(patientId, {
+        submit: true,
+        markVerified: true,
+        broadcast: true,
+      });
+      setUnifiedReview(handover);
+      setSubmittedBanner(handover);
+      setProfile(handover.clinicalProfile);
+      onHandoverSubmitted(handover);
+
+      const qrResult = await generateParamedicPatientQRToken({
+        handoverId: handover.handoverId,
+        actor: {
+          ...DEFAULT_PARAMEDIC_ACTOR,
+          userId: profile.paramedicDetails.paramedicId || DEFAULT_PARAMEDIC_ACTOR.userId,
+          displayName:
+            profile.paramedicDetails.ambulanceId || DEFAULT_PARAMEDIC_ACTOR.displayName,
+        },
+        hospitalName: profile.paramedicDetails.hospitalDestination || DEFAULT_HOSPITAL_NAME,
+      });
+      setActiveQRModal({ handover, qrResult });
+    } catch (err) {
+      setQrError(err instanceof Error ? err.message : 'Unable to generate Patient QR code.');
+    } finally {
+      setIsGeneratingQR(false);
+    }
+  };
+
+  const handleRevokeParamedicQR = async (tokenId: string) => {
+    const updated = await revokePatientQRToken({
+      tokenId,
+      actor: {
+        ...DEFAULT_PARAMEDIC_ACTOR,
+        userId: profile?.paramedicDetails.paramedicId || DEFAULT_PARAMEDIC_ACTOR.userId,
+        displayName:
+          profile?.paramedicDetails.ambulanceId || DEFAULT_PARAMEDIC_ACTOR.displayName,
+      },
+      reason: 'Revoked by Paramedic before ED handover',
+    });
+    if (activeQRModal) {
+      setActiveQRModal({
+        ...activeQRModal,
+        qrResult: {
+          ...activeQRModal.qrResult,
+          tokenRecord: updated,
+        },
+      });
+    }
+  };
+
   if (!profile) {
     return (
       <div className="clinical-card rounded-3xl p-8 text-center text-sm text-slate-500">
@@ -305,8 +376,24 @@ export const PatientClinicalInfoTab: React.FC<PatientClinicalInfoTabProps> = ({
               <ClipboardCheck className="w-4 h-4" />
               <span>{isGenerating ? 'Compiling...' : 'Review Unified Handover'}</span>
             </button>
+
+            <button
+              id="btn-paramedic-generate-qr"
+              type="button"
+              onClick={handleGenerateParamedicQR}
+              disabled={isGeneratingQR}
+              className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-teal-300 border border-slate-800 text-xs font-bold uppercase tracking-wider shadow-md min-h-[44px] active:scale-95 transition-all"
+            >
+              <QrCode className="w-4 h-4 text-teal-400" />
+              <span>{isGeneratingQR ? 'Generating QR...' : 'GENERATE PATIENT QR'}</span>
+            </button>
           </div>
         </div>
+        {qrError && (
+          <div className="mx-4 sm:mx-6 mb-4 rounded-xl bg-rose-50 border border-rose-200 px-3.5 py-2 text-xs text-rose-700 font-medium">
+            {qrError}
+          </div>
+        )}
       </section>
 
       {/* SUBMITTED BANNER */}
@@ -324,14 +411,26 @@ export const PatientClinicalInfoTab: React.FC<PatientClinicalInfoTabProps> = ({
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={onNavigateToHospital}
-            className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-slate-900 text-teal-300 text-xs font-bold min-h-[42px] hover:bg-slate-800 transition-all"
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              id="btn-banner-generate-qr"
+              type="button"
+              onClick={handleGenerateParamedicQR}
+              disabled={isGeneratingQR}
+              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-gradient-to-r from-teal-700 to-emerald-600 text-white text-xs font-bold min-h-[42px] hover:from-teal-600 hover:to-emerald-500 transition-all shadow-sm"
+            >
+              <QrCode className="w-4 h-4" />
+              <span>GENERATE PATIENT QR</span>
+            </button>
+            <button
+              type="button"
+              onClick={onNavigateToHospital}
+              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-slate-900 text-teal-300 text-xs font-bold min-h-[42px] hover:bg-slate-800 transition-all"
           >
             <span>Open Hospital ED View</span>
             <ExternalLink className="w-3.5 h-3.5" />
           </button>
+          </div>
         </div>
       )}
 
@@ -910,9 +1009,11 @@ export const PatientClinicalInfoTab: React.FC<PatientClinicalInfoTabProps> = ({
             </div>
             <div>
               <h3 className="font-display text-sm sm:text-base font-bold text-slate-900">
-                D. Medical History
+                D. Medical History &amp; Allergy Status (Optional)
               </h3>
-              <p className="text-[11px] text-slate-500">Allergies, conditions & home medications</p>
+              <p className="text-[11px] text-slate-500">
+                Not required in critical care — leave blank if unknown; only pre-known alerts are preserved in QR
+              </p>
             </div>
           </div>
 
@@ -1508,6 +1609,17 @@ export const PatientClinicalInfoTab: React.FC<PatientClinicalInfoTabProps> = ({
               <Send className="w-4 h-4" />
               <span>{isSubmitting ? 'Submitting...' : 'Submit Handover to ED'}</span>
             </button>
+
+            <button
+              id="btn-paramedic-generate-qr-submission"
+              type="button"
+              onClick={handleGenerateParamedicQR}
+              disabled={isGeneratingQR}
+              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-teal-300 border border-slate-800 text-xs font-bold uppercase tracking-wider shadow-md min-h-[44px] active:scale-95 transition-all"
+            >
+              <QrCode className="w-4 h-4 text-teal-400" />
+              <span>{isGeneratingQR ? 'Generating QR...' : 'GENERATE PATIENT QR'}</span>
+            </button>
           </div>
         </div>
 
@@ -1629,6 +1741,16 @@ export const PatientClinicalInfoTab: React.FC<PatientClinicalInfoTabProps> = ({
           </div>
         )}
       </section>
+
+      {activeQRModal && (
+        <PatientQRModal
+          isOpen={true}
+          handover={activeQRModal.handover}
+          qrResult={activeQRModal.qrResult}
+          onClose={() => setActiveQRModal(null)}
+          onRevoke={handleRevokeParamedicQR}
+        />
+      )}
     </div>
   );
 };

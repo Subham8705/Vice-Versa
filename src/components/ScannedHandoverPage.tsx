@@ -6,6 +6,7 @@ import {
   Clock,
   FileText,
   HeartPulse,
+  KeyRound,
   Pill,
   Printer,
   ShieldAlert,
@@ -19,9 +20,12 @@ import { displayOrUnknown, formatTimeHHMM } from '../lib/fhir';
 import { sortRecordsByHLC } from '../lib/hlc';
 import {
   computeEffectiveTokenStatus,
+  decodeEncryptedHandoverQRPayload,
   decodeHandoverQRPayload,
   DEFAULT_HOSPITAL_NAME,
   extractOpaqueTokenFromScanInput,
+  provisionQRHandoverKey,
+  provisionQRHandoverPassphrase,
 } from '../lib/qrHandover';
 
 interface ScannedHandoverPageProps {
@@ -38,6 +42,8 @@ export const ScannedHandoverPage: React.FC<ScannedHandoverPageProps> = ({
   const [hospitalName, setHospitalName] = useState<string>(DEFAULT_HOSPITAL_NAME);
   const [errorState, setErrorState] = useState<{ title: string; message: string } | null>(null);
   const [isLoading, setIsLoading] = useState(true);
+  const [keyInput, setKeyInput] = useState('');
+  const [retryTick, setRetryTick] = useState(0);
 
   useEffect(() => {
     let active = true;
@@ -47,8 +53,24 @@ export const ScannedHandoverPage: React.FC<ScannedHandoverPageProps> = ({
       setErrorState(null);
       setHandover(null);
 
-      // 1. Try self-contained cross-device QR payload (works on any phone)
-      const portable = decodeHandoverQRPayload(scanInput);
+      // 1. Try self-contained encrypted (e2_...) or compact portable QR payload
+      let portable = null;
+      try {
+        portable =
+          (await decodeEncryptedHandoverQRPayload(scanInput)) ||
+          decodeHandoverQRPayload(scanInput);
+      } catch (err) {
+        if (!active) return;
+        setErrorState({
+          title: 'Invalid or Tampered Encrypted QR',
+          message:
+            err instanceof Error
+              ? err.message
+              : 'Unable to decrypt QR handover payload with this device key.',
+        });
+        setIsLoading(false);
+        return;
+      }
       if (portable) {
         try {
           if (portable.tokenId && portable.tokenId !== 'PORTABLE-QR') {
@@ -175,7 +197,26 @@ export const ScannedHandoverPage: React.FC<ScannedHandoverPageProps> = ({
     return () => {
       active = false;
     };
-  }, [scanInput]);
+  }, [scanInput, retryTick]);
+
+  const handleUnlockWithKey = async () => {
+    const val = keyInput.trim();
+    if (!val) return;
+    try {
+      if (/^[A-Za-z0-9_-]{43,44}=*$/.test(val) || /^[0-9a-fA-F]{64}$/.test(val)) {
+        provisionQRHandoverKey(val);
+      } else {
+        await provisionQRHandoverPassphrase(val);
+      }
+      setKeyInput('');
+      setRetryTick((n) => n + 1);
+    } catch (err) {
+      setErrorState({
+        title: 'Key Provisioning Failed',
+        message: err instanceof Error ? err.message : 'Unable to apply decryption key.',
+      });
+    }
+  };
 
   const profile = handover?.clinicalProfile;
   const meds = handover
@@ -236,12 +277,40 @@ export const ScannedHandoverPage: React.FC<ScannedHandoverPageProps> = ({
         )}
 
         {!isLoading && errorState && (
-          <div className="bg-rose-50 border border-rose-300 border-l-4 border-l-rose-600 rounded-3xl p-6 flex items-start gap-3 text-rose-950">
-            <ShieldAlert className="w-6 h-6 text-rose-600 flex-shrink-0 mt-0.5" />
-            <div>
-              <h2 className="font-bold text-base">{errorState.title}</h2>
-              <p className="text-sm mt-1">{errorState.message}</p>
+          <div className="bg-rose-50 border border-rose-300 border-l-4 border-l-rose-600 rounded-3xl p-6 space-y-3 text-rose-950">
+            <div className="flex items-start gap-3">
+              <ShieldAlert className="w-6 h-6 text-rose-600 flex-shrink-0 mt-0.5" />
+              <div>
+                <h2 className="font-bold text-base">{errorState.title}</h2>
+                <p className="text-sm mt-1">{errorState.message}</p>
+              </div>
             </div>
+            {(errorState.title.includes('Encrypted') ||
+              errorState.message.includes('AES-256-GCM') ||
+              errorState.message.includes('provisioned')) && (
+              <div className="bg-white border border-rose-200 rounded-2xl p-3.5 space-y-2">
+                <label className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                  <KeyRound className="w-3.5 h-3.5 text-teal-700" />
+                  <span>Provision Matching EMS/ED AES-256-GCM Key (if opened in another browser)</span>
+                </label>
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    type="text"
+                    value={keyInput}
+                    onChange={(e) => setKeyInput(e.target.value)}
+                    placeholder="Paste AES key from Paramedic QR Modal..."
+                    className="flex-1 min-w-[220px] rounded-xl border border-slate-300 px-3 py-2 text-xs font-mono text-slate-900"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleUnlockWithKey()}
+                    className="px-4 py-2 rounded-xl bg-teal-700 hover:bg-teal-600 text-white text-xs font-bold min-h-[38px]"
+                  >
+                    Unlock Record
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
 

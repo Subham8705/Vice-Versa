@@ -17,6 +17,7 @@ import {
   ChevronDown,
   ChevronUp,
   Plus,
+  QrCode,
 } from 'lucide-react';
 import { extractMedicationNER, initNERPipeline } from '../lib/ner';
 import { PROCEDURE_LEXICON } from '../lib/extract';
@@ -28,6 +29,7 @@ import type {
   MedUnit,
   PatientClinicalProfile,
   PatientEncounter,
+  UnifiedClinicalHandoverRecord,
 } from '../lib/types';
 import { checkSafety } from '../lib/safety';
 import { calculateRecordHash } from '../lib/chain';
@@ -41,6 +43,13 @@ import {
   addVitalSignObservation,
   generateUnifiedClinicalHandover,
 } from '../lib/db';
+import {
+  DEFAULT_HOSPITAL_NAME,
+  DEFAULT_PARAMEDIC_ACTOR,
+  generateParamedicPatientQRToken,
+  revokePatientQRToken,
+  type GeneratedQRResult,
+} from '../lib/qrHandover';
 import { computeDeterministicEventId, nextHLCTimestamp } from '../lib/hlc';
 import { formatTimeHHMM, formatInterventionDisplay, buildFHIRMedicationAdministration } from '../lib/fhir';
 import {
@@ -50,6 +59,7 @@ import {
   cancelRecording,
 } from '../lib/medasrStt';
 import { DraftClinicalNoteCard } from './DraftClinicalNoteCard';
+import { PatientQRModal } from './PatientQRModal';
 
 const QUICK_TEMPLATES = [
   {
@@ -143,6 +153,11 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
   const [quickGcs, setQuickGcs] = useState('');
   const [quickTemp, setQuickTemp] = useState('');
   const [quickRr, setQuickRr] = useState('');
+  const [isGeneratingQR, setIsGeneratingQR] = useState(false);
+  const [qrModalState, setQrModalState] = useState<{
+    handover: UnifiedClinicalHandoverRecord;
+    qrResult: GeneratedQRResult;
+  } | null>(null);
 
   useEffect(() => {
     const pid = activePatient?.id || 'PAT-001';
@@ -201,6 +216,55 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
     setQuickGcs('');
     setProfileSaveMsg('Vitals recorded');
     setTimeout(() => setProfileSaveMsg(null), 1600);
+  };
+
+  const handleGenerateCaptureQR = async () => {
+    const pid = activePatient?.id || 'PAT-001';
+    setIsGeneratingQR(true);
+    try {
+      if (patientProfile) {
+        await savePatientClinicalProfile(patientProfile);
+      }
+      await handleLogQuickVitals();
+      const handover = await generateUnifiedClinicalHandover(pid, {
+        submit: true,
+        markVerified: true,
+        broadcast: true,
+      });
+      const qrResult = await generateParamedicPatientQRToken({
+        handoverId: handover.handoverId,
+        actor: {
+          ...DEFAULT_PARAMEDIC_ACTOR,
+          userId: patientProfile?.paramedicDetails.paramedicId || DEFAULT_PARAMEDIC_ACTOR.userId,
+          displayName:
+            patientProfile?.paramedicDetails.ambulanceId || DEFAULT_PARAMEDIC_ACTOR.displayName,
+        },
+        hospitalName:
+          patientProfile?.paramedicDetails.hospitalDestination || DEFAULT_HOSPITAL_NAME,
+      });
+      setQrModalState({ handover, qrResult });
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Unable to generate Patient QR code.');
+    } finally {
+      setIsGeneratingQR(false);
+    }
+  };
+
+  const handleRevokeCaptureQR = async (tokenId: string) => {
+    const updated = await revokePatientQRToken({
+      tokenId,
+      actor: DEFAULT_PARAMEDIC_ACTOR,
+      reason: 'Revoked by Paramedic before ED handover',
+    });
+    if (qrModalState) {
+      setQrModalState({
+        ...qrModalState,
+        qrResult: {
+          ...qrModalState.qrResult,
+          tokenRecord: updated,
+        },
+      });
+    }
   };
 
   // Live incident clock tick
@@ -585,12 +649,22 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
               </div>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               {profileSaveMsg && (
                 <span className="text-[11px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 rounded-full">
                   {profileSaveMsg} ✓
                 </span>
               )}
+              <button
+                id="btn-capture-generate-qr"
+                type="button"
+                onClick={handleGenerateCaptureQR}
+                disabled={isGeneratingQR}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-teal-300 border border-slate-800 text-xs font-bold uppercase tracking-wider min-h-[34px] shadow-sm active:scale-95 transition-all"
+              >
+                <QrCode className="w-3.5 h-3.5 text-teal-400" />
+                <span>{isGeneratingQR ? 'Generating QR...' : 'GENERATE PATIENT QR'}</span>
+              </button>
               <button
                 type="button"
                 onClick={() => setShowExtendedProfile((p) => !p)}
@@ -703,26 +777,33 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
               </div>
 
               <div className="col-span-2 sm:col-span-1">
-                <label htmlFor="quick-allergies" className="text-[10px] font-bold text-slate-600 uppercase tracking-wider block mb-1">
-                  Known Allergies
+                <label htmlFor="quick-avpu" className="text-[10px] font-bold text-slate-600 uppercase tracking-wider block mb-1">
+                  Consciousness (AVPU)
                 </label>
-                <input
-                  id="quick-allergies"
-                  type="text"
-                  value={patientProfile.medicalHistory.knownAllergies}
+                <select
+                  id="quick-avpu"
+                  value={patientProfile.clinicalAssessment.consciousnessLevel}
                   onChange={(e) =>
-                    setPatientProfile({
-                      ...patientProfile,
-                      medicalHistory: {
-                        ...patientProfile.medicalHistory,
-                        knownAllergies: e.target.value,
+                    persistInlineProfile(
+                      {
+                        ...patientProfile,
+                        clinicalAssessment: {
+                          ...patientProfile.clinicalAssessment,
+                          consciousnessLevel: e.target.value as PatientClinicalProfile['clinicalAssessment']['consciousnessLevel'],
+                        },
                       },
-                    })
+                      true
+                    )
                   }
-                  onBlur={() => persistInlineProfile(patientProfile, true)}
-                  placeholder="e.g. Penicillin / NKDA"
-                  className="w-full text-sm text-slate-900 bg-slate-50/80 border border-slate-200 rounded-xl px-3 py-2 focus:bg-white focus:border-teal-500 focus:outline-none min-h-[42px]"
-                />
+                  className="w-full text-sm text-slate-900 bg-slate-50/80 border border-slate-200 rounded-xl px-2.5 py-2 focus:bg-white focus:border-teal-500 focus:outline-none min-h-[42px]"
+                >
+                  <option value="">Unknown</option>
+                  <option value="Alert">Alert</option>
+                  <option value="Voice">Voice</option>
+                  <option value="Pain">Pain</option>
+                  <option value="Unresponsive">Unresponsive</option>
+                  <option value="Confused">Confused</option>
+                </select>
               </div>
             </div>
 
@@ -828,8 +909,51 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
             {showExtendedProfile && (
               <div className="pt-2 border-t border-slate-200/80 grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
                 <div>
+                  <label htmlFor="quick-allergies" className="text-[10px] font-bold text-slate-600 uppercase block mb-1">
+                    Known Allergy Status (Optional)
+                  </label>
+                  <input
+                    id="quick-allergies"
+                    type="text"
+                    value={patientProfile.medicalHistory.knownAllergies}
+                    onChange={(e) =>
+                      setPatientProfile({
+                        ...patientProfile,
+                        medicalHistory: {
+                          ...patientProfile.medicalHistory,
+                          knownAllergies: e.target.value,
+                        },
+                      })
+                    }
+                    onBlur={() => persistInlineProfile(patientProfile, true)}
+                    placeholder="Only if known — leave blank if unknown"
+                    className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 min-h-[40px]"
+                  />
+                </div>
+                <div>
                   <label className="text-[10px] font-bold text-slate-600 uppercase block mb-1">
-                    Existing Conditions
+                    Presenting Condition (Emergency Type)
+                  </label>
+                  <input
+                    type="text"
+                    value={patientProfile.emergency.emergencyType}
+                    onChange={(e) =>
+                      setPatientProfile({
+                        ...patientProfile,
+                        emergency: {
+                          ...patientProfile.emergency,
+                          emergencyType: e.target.value,
+                        },
+                      })
+                    }
+                    onBlur={() => persistInlineProfile(patientProfile, true)}
+                    placeholder="e.g. Cardiac, Trauma / MVC"
+                    className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 min-h-[40px]"
+                  />
+                </div>
+                <div>
+                  <label className="text-[10px] font-bold text-slate-600 uppercase block mb-1">
+                    Critical Condition Status (Optional)
                   </label>
                   <input
                     type="text"
@@ -844,58 +968,9 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
                       })
                     }
                     onBlur={() => persistInlineProfile(patientProfile, true)}
-                    placeholder="e.g. Asthma, Diabetes"
+                    placeholder="Only if critical (leave blank if unknown)"
                     className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 min-h-[40px]"
                   />
-                </div>
-                <div>
-                  <label className="text-[10px] font-bold text-slate-600 uppercase block mb-1">
-                    Current Medications
-                  </label>
-                  <input
-                    type="text"
-                    value={patientProfile.medicalHistory.currentMedications}
-                    onChange={(e) =>
-                      setPatientProfile({
-                        ...patientProfile,
-                        medicalHistory: {
-                          ...patientProfile.medicalHistory,
-                          currentMedications: e.target.value,
-                        },
-                      })
-                    }
-                    onBlur={() => persistInlineProfile(patientProfile, true)}
-                    placeholder="Home meds"
-                    className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 min-h-[40px]"
-                  />
-                </div>
-                <div>
-                  <label className="text-[10px] font-bold text-slate-600 uppercase block mb-1">
-                    Consciousness (AVPU)
-                  </label>
-                  <select
-                    value={patientProfile.clinicalAssessment.consciousnessLevel}
-                    onChange={(e) =>
-                      persistInlineProfile(
-                        {
-                          ...patientProfile,
-                          clinicalAssessment: {
-                            ...patientProfile.clinicalAssessment,
-                            consciousnessLevel: e.target.value as PatientClinicalProfile['clinicalAssessment']['consciousnessLevel'],
-                          },
-                        },
-                        true
-                      )
-                    }
-                    className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 min-h-[40px]"
-                  >
-                    <option value="">Unknown</option>
-                    <option value="Alert">Alert</option>
-                    <option value="Voice">Voice</option>
-                    <option value="Pain">Pain</option>
-                    <option value="Unresponsive">Unresponsive</option>
-                    <option value="Confused">Confused</option>
-                  </select>
                 </div>
                 <div className="sm:col-span-2">
                   <label className="text-[10px] font-bold text-slate-600 uppercase block mb-1">
@@ -992,6 +1067,17 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
               </div>
 
               <div className="flex flex-col sm:flex-row flex-wrap items-stretch sm:items-center gap-2">
+                <button
+                  id="btn-sealed-generate-qr"
+                  type="button"
+                  onClick={handleGenerateCaptureQR}
+                  disabled={isGeneratingQR}
+                  className="inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-gradient-to-r from-teal-700 to-emerald-600 hover:from-teal-600 hover:to-emerald-500 text-white font-bold uppercase tracking-wide rounded-xl text-xs sm:text-sm transition-all shadow-sm active:scale-95 min-h-[44px]"
+                >
+                  <QrCode className="w-4 h-4" />
+                  <span>{isGeneratingQR ? 'Generating QR...' : 'GENERATE PATIENT QR'}</span>
+                </button>
+
                 <button
                   id="btn-log-another"
                   onClick={handleStartNextRecord}
@@ -1271,6 +1357,16 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
           </div>
         )}
       </div>
+
+      {qrModalState && (
+        <PatientQRModal
+          isOpen={true}
+          handover={qrModalState.handover}
+          qrResult={qrModalState.qrResult}
+          onClose={() => setQrModalState(null)}
+          onRevoke={handleRevokeCaptureQR}
+        />
+      )}
     </div>
   );
 };

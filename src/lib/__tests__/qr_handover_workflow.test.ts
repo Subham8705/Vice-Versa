@@ -27,18 +27,33 @@ import {
   subscribeToHospitalFeed,
 } from '../hospitalFeed';
 import {
+  readFileSync,
+} from 'node:fs';
+import path from 'node:path';
+import {
   authenticateDemoClinician,
+  buildCompactEmergencyPayload,
   checkTransportSecurity,
+  clearProvisionedQRKeys,
+  decodeEncryptedHandoverQRPayload,
   decodeHandoverQRPayload,
+  DEFAULT_PARAMEDIC_ACTOR,
   doctorAcknowledgeQRHandover,
+  encodeEncryptedHandoverQRPayload,
   encodeHandoverQRPayload,
   extractOpaqueTokenFromScanInput,
   formatHandoverQRText,
+  generateAndProvisionQRKey,
+  generateParamedicPatientQRToken,
   generatePatientQRToken,
   getQRAccessLogs,
   getTokensForHandover,
+  parseHandoverQRText,
+  provisionQRHandoverKey,
+  provisionQRHandoverPassphrase,
   QRHandoverError,
   regeneratePatientQRToken,
+  resolveEDScannedQR,
   resolveQRTokenAccess,
   revokePatientQRToken,
 } from '../qrHandover';
@@ -701,7 +716,7 @@ describe('QR-Based Structured Patient Clinical Handover System', () => {
     await ensureDefaultPatient();
     await clearAllRecords();
 
-    const phoneDecoded = decodeHandoverQRPayload(decodedWebUrl!);
+    const phoneDecoded = await decodeEncryptedHandoverQRPayload(decodedWebUrl!);
     expect(phoneDecoded).not.toBeNull();
     expect(phoneDecoded!.handover.clinicalProfile.identification.fullName).toBe('Maya Sharma');
     expect(phoneDecoded!.handover.clinicalProfile.identification.age).toBe(29);
@@ -714,7 +729,7 @@ describe('QR-Based Structured Patient Clinical Handover System', () => {
     expect(phoneDecoded!.handover.verifiedRecords[0].drug).toBe('Epinephrine');
     expect(phoneDecoded!.handover.edReconciled).toBe(true);
 
-    // 2. Scan Offline Phone Text QR and verify all paramedic details appear directly in plain text
+    // 2. Scan Offline Phone Text QR and verify emergency details appear
     const decodedText = scanViaJsQR(qrResult.qrTextPayload);
     expect(decodedText).toContain('Maya Sharma');
     expect(decodedText).toContain('29 years');
@@ -723,9 +738,334 @@ describe('QR-Based Structured Patient Clinical Handover System', () => {
     expect(decodedText).toContain('BP 98/64');
     expect(decodedText).toContain('RECONCILED');
 
-    // Keep encodeHandoverQRPayload / formatHandoverQRText helpers verified
+    // Keep sync encodeHandoverQRPayload (z_ deflated or p_ compact) & formatHandoverQRText verified
     const directEncoded = encodeHandoverQRPayload(submitted);
-    expect(directEncoded.startsWith('p_')).toBe(true);
+    expect(directEncoded.startsWith('z_') || directEncoded.startsWith('p_')).toBe(true);
+    expect(decodeHandoverQRPayload(directEncoded)?.handover.patientId).toBe('PAT-001');
     expect(formatHandoverQRText(submitted)).toContain('Maya Sharma');
+  });
+
+  it('19-20. Paramedic generates QR prior to ED reconciliation; ED decodes Offline Phone Text QR & Web Link QR and rejects invalid/malformed QRs', async () => {
+    const profile = await getPatientClinicalProfile('PAT-001');
+    profile.identification.fullName = 'Arjun Verma';
+    profile.identification.age = 47;
+    profile.identification.gender = 'Male';
+    profile.identification.identificationStatus = 'Identified';
+    profile.emergency.emergencyType = 'Cardiac';
+    profile.emergency.chiefComplaint = 'Crushing substernal chest pain';
+    profile.medicalHistory.knownAllergies = 'Morphine';
+    profile.medicalHistory.existingConditions = 'Hypertension';
+    profile.medicalHistory.currentMedications = 'Metoprolol';
+    profile.clinicalAssessment.consciousnessLevel = 'Alert';
+    profile.clinicalAssessment.airwayCondition = 'Patent';
+    profile.clinicalAssessment.breathingCondition = 'Labored / Dyspnea';
+    profile.clinicalAssessment.circulation = 'Weak / Thready pulse';
+    profile.clinicalAssessment.paramedicAssessmentNotes = 'Diaphoretic, ST elevation in V2-V4';
+    profile.paramedicDetails.paramedicId = 'PM-512';
+    profile.paramedicDetails.ambulanceId = 'MEDIC-09';
+    profile.paramedicDetails.hospitalDestination = 'Cardiac Cath / Trauma Bay 1';
+    await savePatientClinicalProfile(profile);
+
+    await addVitalSignObservation('PAT-001', {
+      bloodPressureSystolic: 152,
+      bloodPressureDiastolic: 94,
+      heartRate: 108,
+      respiratoryRate: 22,
+      spo2: 95,
+      temperature: 36.7,
+      temperatureUnit: 'C',
+      gcs: 15,
+      bloodGlucose: 110,
+      source: 'manual',
+    });
+
+    const aspirin = await createSignedEntry('PAT-001', {
+      id: 'rec-paramedic-aspirin',
+      drug: 'Aspirin',
+      dose: 324,
+      unit: 'mg',
+      route: 'oral',
+      reason: 'chest pain',
+      rawText: 'Gave 324 mg aspirin oral for chest pain',
+    });
+    const ecg = await createSignedEntry('PAT-001', {
+      id: 'rec-paramedic-ecg',
+      drug: '12-Lead ECG',
+      procedureName: '12-Lead ECG',
+      isProcedure: true,
+      dose: 1,
+      unit: 'N/A',
+      route: 'N/A',
+      reason: 'chest pain',
+      rawText: 'Acquired 12-lead ECG',
+    });
+    await saveRecord(aspirin, false);
+    await saveRecord(ecg, false);
+
+    // Paramedic compiles and submits handover (NOT yet ED-reconciled)
+    const paramedicHandover = await generateUnifiedClinicalHandover('PAT-001', {
+      submit: true,
+      markVerified: true,
+      broadcast: false,
+    });
+    expect(paramedicHandover.edReconciled).toBe(false);
+
+    // Paramedic CAN generate QR directly without waiting for ED reconciliation
+    const paramedicQR = await generateParamedicPatientQRToken({
+      handoverId: paramedicHandover.handoverId,
+      actor: DEFAULT_PARAMEDIC_ACTOR,
+    });
+    expect(paramedicQR.qrTextPayload).toContain('Arjun Verma');
+    expect(paramedicQR.qrEncryptedPayload.startsWith('e2_')).toBe(true);
+    expect(paramedicQR.qrWebHandoverUrl).toContain('#/handover/e2_');
+
+    // Offline Encrypted QR (AES-256-GCM + pako DEFLATE) resolution in ED
+    const edEncryptedScan = await resolveEDScannedQR({
+      scanInput: paramedicQR.qrEncryptedPayload,
+      actor: ED_DOCTOR,
+    });
+    expect(edEncryptedScan.sourceType).toBe('encrypted-qr');
+    expect(edEncryptedScan.handover.patientId).toBe('PAT-001');
+    expect(edEncryptedScan.handover.clinicalProfile.identification.fullName).toBe('Arjun Verma');
+    expect(edEncryptedScan.handover.verifiedRecords.length).toBeGreaterThanOrEqual(2);
+
+    // Offline Phone Text QR parsing & ED local resolution
+    const parsedText = parseHandoverQRText(paramedicQR.qrTextPayload);
+    expect(parsedText).not.toBeNull();
+    expect(parsedText!.handover.clinicalProfile.identification.fullName).toBe('Arjun Verma');
+    expect(parsedText!.handover.clinicalProfile.identification.age).toBe(47);
+    expect(parsedText!.handover.clinicalProfile.medicalHistory.knownAllergies).toBe('Morphine');
+    expect(parsedText!.handover.clinicalProfile.vitals[0].bloodPressureSystolic).toBe(152);
+    expect(parsedText!.handover.clinicalProfile.vitals[0].spo2).toBe(95);
+
+    const edTextScan = await resolveEDScannedQR({
+      scanInput: paramedicQR.qrTextPayload,
+      actor: ED_DOCTOR,
+    });
+    expect(edTextScan.sourceType).toBe('phone-text-qr');
+    expect(edTextScan.handover.patientId).toBe('PAT-001');
+    expect(edTextScan.handover.verifiedRecords.length).toBeGreaterThanOrEqual(2);
+
+    // ED resolves Encrypted Web Record Link QR locally as well
+    const edWebScan = await resolveEDScannedQR({
+      scanInput: paramedicQR.qrWebHandoverUrl,
+      actor: ED_DOCTOR,
+    });
+    expect(edWebScan.sourceType).toBe('encrypted-qr');
+    expect(edWebScan.handover.clinicalProfile.identification.fullName).toBe('Arjun Verma');
+
+    // Invalid / malformed / blank QRs are rejected cleanly with QRHandoverError
+    await expect(
+      resolveEDScannedQR({ scanInput: '   ', actor: ED_DOCTOR })
+    ).rejects.toMatchObject({ code: 'INVALID_TOKEN' });
+
+    await expect(
+      resolveEDScannedQR({ scanInput: 'https://example.com/random-qr', actor: ED_DOCTOR })
+    ).rejects.toMatchObject({ code: 'INVALID_TOKEN' });
+
+    await expect(
+      resolveEDScannedQR({ scanInput: 'F2R EMERGENCY HANDOVER\nCorrupted: yes', actor: ED_DOCTOR })
+    ).rejects.toMatchObject({ code: 'INVALID_TOKEN' });
+
+    await expect(
+      resolveEDScannedQR({ scanInput: 'https://f2r.app/#/handover/p_invalid_base64_payload', actor: ED_DOCTOR })
+    ).rejects.toMatchObject({ code: 'INVALID_TOKEN' });
+
+    // Revoking Paramedic QR blocks subsequent ED Web Link QR scans
+    await revokePatientQRToken({
+      tokenId: paramedicQR.tokenRecord.tokenId,
+      actor: DEFAULT_PARAMEDIC_ACTOR,
+      reason: 'Superseded handover details',
+    });
+    await expect(
+      resolveEDScannedQR({ scanInput: paramedicQR.qrWebHandoverUrl, actor: ED_DOCTOR })
+    ).rejects.toMatchObject({ code: 'REVOKED' });
+  });
+
+  it('21. Enforces strict two-view role separation: Paramedic generates QR (no scanner); ED scans QR via html5-qrcode (no generator)', () => {
+    const componentsDir = path.resolve(__dirname, '../../components');
+    const captureSrc = readFileSync(path.join(componentsDir, 'CaptureTab.tsx'), 'utf8');
+    const clinicalSrc = readFileSync(path.join(componentsDir, 'PatientClinicalInfoTab.tsx'), 'utf8');
+    const qrModalSrc = readFileSync(path.join(componentsDir, 'PatientQRModal.tsx'), 'utf8');
+    const edDashboardSrc = readFileSync(path.join(componentsDir, 'HospitalDashboard.tsx'), 'utf8');
+    const edScannerSrc = readFileSync(path.join(componentsDir, 'EDQRScannerPanel.tsx'), 'utf8');
+    const headerSrc = readFileSync(path.join(componentsDir, 'Header.tsx'), 'utf8');
+
+    // Paramedic generates QR and contains NO QR scanner
+    expect(captureSrc).toContain('GENERATE PATIENT QR');
+    expect(clinicalSrc).toContain('GENERATE PATIENT QR');
+    expect(captureSrc).not.toContain('EDQRScannerPanel');
+    expect(captureSrc).not.toContain('html5-qrcode');
+    expect(clinicalSrc).not.toContain('EDQRScannerPanel');
+    expect(clinicalSrc).not.toContain('html5-qrcode');
+    expect(qrModalSrc).not.toContain('Preview Scanned Record');
+
+    // Emergency Dept scans QR via html5-qrcode and contains NO QR generator
+    expect(edDashboardSrc).toContain('EDQRScannerPanel');
+    expect(edDashboardSrc).not.toContain('PatientQRModal');
+    expect(edDashboardSrc).not.toContain('GENERATE PATIENT QR');
+    expect(edDashboardSrc).not.toContain('generatePatientQRToken');
+    expect(edScannerSrc).toContain('html5-qrcode');
+    expect(edScannerSrc).toContain('SCAN PATIENT QR');
+
+    // Strictly two views (Paramedic & Emergency Dept)
+    expect(headerSrc).not.toContain('Doctor Portal');
+    expect(headerSrc).not.toContain('Doctor View');
+  });
+
+  it('22-24. Optimizes emergency payload with pako DEFLATE + AES-256-GCM, omits uncollected history/unknown negatives, measures byte savings, and rejects tampered/wrong-key payloads', async () => {
+    const sharedKey = generateAndProvisionQRKey().rawKeyBase64Url;
+
+    // Critical patient with NO allergy or past medical history collected
+    const profile = await getPatientClinicalProfile('PAT-001');
+    profile.identification.fullName = 'Crit Patient';
+    profile.identification.age = 62;
+    profile.identification.gender = 'Male';
+    profile.identification.identificationStatus = 'Identified';
+    profile.emergency.emergencyType = 'Cardiac Arrest / STEMI';
+    profile.emergency.chiefComplaint = 'Unresponsive after witnessed collapse';
+    profile.clinicalAssessment.consciousnessLevel = 'Unresponsive';
+    profile.clinicalAssessment.airwayCondition = 'Secured (ETT/SGA)';
+    profile.clinicalAssessment.paramedicAssessmentNotes = 'ROSC achieved after 1 shock';
+    // Lengthy background / home medications that MUST be excluded from emergency QR
+    profile.medicalHistory.knownAllergies = '';
+    profile.medicalHistory.existingConditions = '';
+    profile.medicalHistory.currentMedications = 'Atorvastatin 40mg daily, Lisinopril 20mg, Metformin 1000mg BID';
+    profile.medicalHistory.relevantHistory = 'Prior appendectomy 1998, remote ACL repair';
+    profile.paramedicDetails.paramedicId = 'PM-909';
+    profile.paramedicDetails.ambulanceId = 'ALS-12';
+    await savePatientClinicalProfile(profile);
+
+    await addVitalSignObservation('PAT-001', {
+      bloodPressureSystolic: 92,
+      bloodPressureDiastolic: 58,
+      heartRate: 114,
+      respiratoryRate: 16,
+      spo2: 96,
+      temperature: 36.4,
+      temperatureUnit: 'C',
+      gcs: 6,
+      bloodGlucose: 140,
+      source: 'manual',
+    });
+
+    const amio = await createSignedEntry('PAT-001', {
+      id: 'rec-opt-amio',
+      drug: 'Amiodarone',
+      dose: 300,
+      unit: 'mg',
+      route: 'IV',
+      reason: 'cardiac arrest',
+    });
+    const defib = await createSignedEntry('PAT-001', {
+      id: 'rec-opt-defib',
+      drug: 'Defibrillation',
+      procedureName: 'Defibrillation 200J',
+      isProcedure: true,
+      dose: 200,
+      unit: 'J',
+      route: 'N/A',
+      reason: 'cardiac arrest',
+    });
+    await saveRecord(amio, false);
+    await saveRecord(defib, false);
+
+    const handover = await generateUnifiedClinicalHandover('PAT-001', {
+      submit: true,
+      markVerified: true,
+      broadcast: false,
+    });
+
+    // Verify compact JSON strips empty values & lengthy background meds/history
+    const compact = buildCompactEmergencyPayload(handover);
+    const compactStr = JSON.stringify(compact);
+    expect(compactStr).not.toContain('Atorvastatin');
+    expect(compactStr).not.toContain('appendectomy');
+    expect(compactStr).not.toContain('"ks"'); // no empty allergy/history block fabricated
+
+    const { encryptedPayload, metrics } = await encodeEncryptedHandoverQRPayload(handover);
+    expect(encryptedPayload.startsWith('e2_')).toBe(true);
+    // Encryption key is NEVER embedded inside QR payload
+    expect(encryptedPayload).not.toContain(sharedKey);
+
+    // Byte size measurement checks: optimization reduces size substantially
+    expect(metrics.unoptimizedJsonBytes).toBeGreaterThan(metrics.compactJsonBytes);
+    expect(metrics.compressedBytes).toBeLessThanOrEqual(metrics.compactJsonBytes);
+    expect(metrics.encryptedPayloadBytes).toBeLessThan(metrics.unoptimizedJsonBytes);
+    expect(metrics.savingsVsUnoptimizedPct).toBeGreaterThan(20);
+
+    // Clear local IndexedDB to simulate a separate offline ED device scanning the encrypted QR
+    await resetDatabaseInstanceForTests();
+    await ensureDefaultPatient();
+    await clearAllRecords();
+
+    // Offline ED decode + decrypt + decompress preserves essential emergency fields
+    // and keeps unknown allergy/history blank rather than representing it as negative
+    const scanned = await resolveEDScannedQR({
+      scanInput: encryptedPayload,
+      actor: ED_DOCTOR,
+    });
+    expect(scanned.sourceType).toBe('encrypted-qr');
+    expect(scanned.handover.clinicalProfile.identification.fullName).toBe('Crit Patient');
+    expect(scanned.handover.clinicalProfile.identification.age).toBe(62);
+    expect(scanned.handover.clinicalProfile.emergency.chiefComplaint).toBe(
+      'Unresponsive after witnessed collapse'
+    );
+    expect(scanned.handover.clinicalProfile.vitals[0].heartRate).toBe(114);
+    expect(scanned.handover.clinicalProfile.vitals[0].gcs).toBe(6);
+    expect(scanned.handover.clinicalProfile.clinicalAssessment.consciousnessLevel).toBe('Unresponsive');
+    expect(scanned.handover.clinicalProfile.medicalHistory.knownAllergies).toBe('');
+    expect(scanned.handover.clinicalProfile.medicalHistory.currentMedications).toBe('');
+    expect(scanned.handover.verifiedRecords.map((r) => r.drug)).toContain('Amiodarone');
+    expect(scanned.handover.verifiedRecords.map((r) => r.procedureName || r.drug)).toContain(
+      'Defibrillation 200J'
+    );
+
+    // Tampered AES-256-GCM ciphertext must be rejected cleanly
+    const midIdx = Math.floor(encryptedPayload.length / 2);
+    const flippedChar = encryptedPayload[midIdx] === 'A' ? 'B' : 'A';
+    const tamperedPayload =
+      encryptedPayload.slice(0, midIdx) + flippedChar + encryptedPayload.slice(midIdx + 1);
+    await expect(
+      resolveEDScannedQR({ scanInput: tamperedPayload, actor: ED_DOCTOR })
+    ).rejects.toMatchObject({ code: 'INVALID_TOKEN' });
+
+    // Mismatched provisioned AES-256-GCM key must be rejected cleanly
+    generateAndProvisionQRKey();
+    await expect(
+      resolveEDScannedQR({ scanInput: encryptedPayload, actor: ED_DOCTOR })
+    ).rejects.toMatchObject({ code: 'INVALID_TOKEN' });
+
+    // Missing provisioned key must be rejected cleanly
+    clearProvisionedQRKeys({ disableAutoProvision: true });
+    await expect(
+      resolveEDScannedQR({ scanInput: encryptedPayload, actor: ED_DOCTOR })
+    ).rejects.toMatchObject({ code: 'UNAUTHORIZED' });
+
+    // Re-provision shared key -> decrypts successfully again (even if clipboard copy wrapped/quoted)
+    provisionQRHandoverKey(sharedKey);
+    const wrappedCopy = `  "${encryptedPayload.slice(0, 20)}\n${encryptedPayload.slice(20)}"  `;
+    const wrappedLink = `http://localhost:5173/#/handover/${encryptedPayload}\n`;
+    const reVerified = await resolveEDScannedQR({
+      scanInput: wrappedCopy,
+      actor: ED_DOCTOR,
+    });
+    expect(reVerified.handover.patientId).toBe('PAT-001');
+    const linkVerified = await resolveEDScannedQR({
+      scanInput: wrappedLink,
+      actor: ED_DOCTOR,
+    });
+    expect(linkVerified.handover.patientId).toBe('PAT-001');
+
+    // Passphrase pairing across browsers/devices
+    await provisionQRHandoverPassphrase('Metro-EMS-2026');
+    const pairedPayload = await encodeEncryptedHandoverQRPayload(handover);
+    clearProvisionedQRKeys({ disableAutoProvision: true });
+    await provisionQRHandoverPassphrase('Metro-EMS-2026');
+    const pairedDecoded = await resolveEDScannedQR({
+      scanInput: `http://localhost:5173/#/handover/${pairedPayload.encryptedPayload}`,
+      actor: ED_DOCTOR,
+    });
+    expect(pairedDecoded.handover.clinicalProfile.identification.fullName).toBe('Crit Patient');
   });
 });

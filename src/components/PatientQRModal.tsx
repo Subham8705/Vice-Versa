@@ -7,20 +7,21 @@ import {
   X,
   CheckCircle2,
   AlertTriangle,
-  ExternalLink,
   Copy,
   Check,
   Smartphone,
   Globe,
+  Lock,
+  KeyRound,
 } from 'lucide-react';
 import type {
   QRTokenStatus,
   UnifiedClinicalHandoverRecord,
 } from '../lib/types';
 import {
-  buildWebHandoverQRUrl,
   computeEffectiveTokenStatus,
   DEFAULT_HOSPITAL_NAME,
+  getProvisionedQRKeySnapshot,
   renderQRGraphics,
   type GeneratedQRResult,
 } from '../lib/qrHandover';
@@ -31,7 +32,6 @@ interface PatientQRModalProps {
   qrResult: GeneratedQRResult;
   onClose: () => void;
   onRevoke: (tokenId: string) => Promise<void>;
-  onOpenScannedHandover: (webHandoverUrl: string) => void;
 }
 
 function isLocalhostHost(): boolean {
@@ -46,12 +46,9 @@ export const PatientQRModal: React.FC<PatientQRModalProps> = ({
   qrResult,
   onClose,
   onRevoke,
-  onOpenScannedHandover,
 }) => {
   const runningLocalhost = isLocalhostHost();
-  const [qrFormat, setQrFormat] = useState<'text' | 'web'>(() =>
-    runningLocalhost ? 'text' : 'web'
-  );
+  const [qrFormat, setQrFormat] = useState<'encrypted' | 'web' | 'text'>('encrypted');
   const [customOrigin, setCustomOrigin] = useState<string>(() =>
     typeof window !== 'undefined' ? window.location.origin : 'https://localhost'
   );
@@ -60,15 +57,18 @@ export const PatientQRModal: React.FC<PatientQRModalProps> = ({
 
   const [isRevoking, setIsRevoking] = useState(false);
   const [copiedRef, setCopiedRef] = useState(false);
+  const [copiedKey, setCopiedKey] = useState(false);
+  const [keyFingerprint, setKeyFingerprint] = useState<string>('');
 
-  const webUrl = buildWebHandoverQRUrl(handover, {
-    tokenId: qrResult.tokenRecord.tokenId,
-    hospitalName: qrResult.tokenRecord.hospitalName,
-    expiresAt: qrResult.tokenRecord.expiresAt,
-    origin: customOrigin.trim() || undefined,
-  });
+  const cleanOrigin = (customOrigin.trim() || 'https://localhost').replace(/\/+$/, '');
+  const encryptedWebUrl = `${cleanOrigin}/#/handover/${qrResult.qrEncryptedPayload}`;
 
-  const activePayload = qrFormat === 'text' ? qrResult.qrTextPayload : webUrl;
+  const activePayload =
+    qrFormat === 'encrypted'
+      ? qrResult.qrEncryptedPayload
+      : qrFormat === 'web'
+      ? encryptedWebUrl
+      : qrResult.qrTextPayload;
 
   useEffect(() => {
     let active = true;
@@ -83,6 +83,19 @@ export const PatientQRModal: React.FC<PatientQRModalProps> = ({
       active = false;
     };
   }, [activePayload]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let active = true;
+    getProvisionedQRKeySnapshot()
+      .then((snap) => {
+        if (active) setKeyFingerprint(snap.fingerprint);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
@@ -154,13 +167,50 @@ export const PatientQRModal: React.FC<PatientQRModalProps> = ({
     }
   };
 
-  const handleCopyPayload = async () => {
+  const writeClipboardWithFallback = async (text: string): Promise<boolean> => {
     try {
-      await navigator.clipboard.writeText(activePayload);
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {
+      // fallback below
+    }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      return ok;
+    } catch {
+      return false;
+    }
+  };
+
+  const handleCopyPayload = async () => {
+    const ok = await writeClipboardWithFallback(activePayload);
+    if (ok) {
       setCopiedRef(true);
       setTimeout(() => setCopiedRef(false), 2000);
+    }
+  };
+
+  const handleCopyAgencyKey = async () => {
+    try {
+      const snap = await getProvisionedQRKeySnapshot();
+      setKeyFingerprint(snap.fingerprint);
+      const ok = await writeClipboardWithFallback(snap.rawKeyBase64Url);
+      if (ok) {
+        setCopiedKey(true);
+        setTimeout(() => setCopiedKey(false), 2200);
+      }
     } catch {
-      // ignore clipboard errors
+      // ignore if crypto key is unavailable
     }
   };
 
@@ -201,25 +251,26 @@ export const PatientQRModal: React.FC<PatientQRModalProps> = ({
 
         {/* Body */}
         <div className="p-5 sm:p-6 space-y-4">
-          {/* QR Format Selector for Phone Scanning */}
+          {/* QR Format Selector & Encryption Metrics */}
           <div className="bg-black/40 border border-white/[0.1] rounded-2xl p-3 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-300">
-                QR Scan Mode
+              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
+                <Lock className="w-3.5 h-3.5 text-emerald-400" />
+                <span>QR Payload Format</span>
               </span>
-              <div className="flex rounded-xl bg-[#06090F] p-1 border border-white/[0.1]">
+              <div className="flex flex-wrap rounded-xl bg-[#06090F] p-1 border border-white/[0.1] gap-1">
                 <button
-                  id="btn-qr-mode-text"
+                  id="btn-qr-mode-encrypted"
                   type="button"
-                  onClick={() => setQrFormat('text')}
+                  onClick={() => setQrFormat('encrypted')}
                   className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
-                    qrFormat === 'text'
-                      ? 'bg-teal-500 text-slate-950'
+                    qrFormat === 'encrypted'
+                      ? 'bg-emerald-400 text-slate-950'
                       : 'text-slate-300 hover:text-white'
                   }`}
                 >
-                  <Smartphone className="w-3.5 h-3.5" />
-                  <span>Phone Text QR (Offline)</span>
+                  <Lock className="w-3.5 h-3.5" />
+                  <span>Encrypted Offline QR (AES-256-GCM)</span>
                 </button>
                 <button
                   id="btn-qr-mode-web"
@@ -232,14 +283,63 @@ export const PatientQRModal: React.FC<PatientQRModalProps> = ({
                   }`}
                 >
                   <Globe className="w-3.5 h-3.5" />
-                  <span>Web Record Link QR</span>
+                  <span>Encrypted Web Link</span>
+                </button>
+                <button
+                  id="btn-qr-mode-text"
+                  type="button"
+                  onClick={() => setQrFormat('text')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
+                    qrFormat === 'text'
+                      ? 'bg-teal-500 text-slate-950'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <Smartphone className="w-3.5 h-3.5" />
+                  <span>Text Card</span>
                 </button>
               </div>
             </div>
 
-            {qrFormat === 'text' ? (
+            {/* Optimization & Size Telemetry */}
+            <div
+              id="qr-payload-size-metrics"
+              className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] bg-white/[0.03] border border-white/[0.06] rounded-xl p-2.5"
+            >
+              <div>
+                <span className="text-slate-400 block">Unoptimized JSON</span>
+                <strong className="font-mono text-slate-200">
+                  {qrResult.payloadMetrics.unoptimizedJsonBytes} B
+                </strong>
+              </div>
+              <div>
+                <span className="text-slate-400 block">Compact + DEFLATE</span>
+                <strong className="font-mono text-teal-300">
+                  {qrResult.payloadMetrics.compressedBytes} B
+                  {qrResult.payloadMetrics.compressionApplied ? ' (pako)' : ' (raw)'}
+                </strong>
+              </div>
+              <div>
+                <span className="text-slate-400 block">AES-256-GCM Final</span>
+                <strong className="font-mono text-emerald-300">
+                  {qrResult.payloadMetrics.encryptedPayloadBytes} B
+                </strong>
+              </div>
+              <div>
+                <span className="text-slate-400 block">Size Reduction</span>
+                <strong className="font-mono text-emerald-300">
+                  -{qrResult.payloadMetrics.savingsVsUnoptimizedPct}%
+                </strong>
+              </div>
+            </div>
+
+            {qrFormat === 'encrypted' ? (
               <p className="text-[11px] text-emerald-300/90 leading-relaxed">
-                <strong>Ready for any phone camera:</strong> Scanning displays the patient&apos;s Name, Age, Sex, Chief Complaint, Allergies, Vitals, History, Assessment, Medications, Procedures, and Paramedic Notes directly on the phone with zero internet or localhost connection needed.
+                <strong>Encrypted for Emergency Dept Scanner:</strong> Emergency handover data is pruned, lossless-compressed with pako DEFLATE, and encrypted using AES-256-GCM with the provisioned EMS/ED key (never embedded in the QR).
+              </p>
+            ) : qrFormat === 'text' ? (
+              <p className="text-[11px] text-amber-200/90 leading-relaxed">
+                Plaintext summary card for human inspection (excludes lengthy medical history). Use Encrypted Offline QR for clinical ED handover scanning.
               </p>
             ) : (
               <div className="space-y-2">
@@ -247,7 +347,7 @@ export const PatientQRModal: React.FC<PatientQRModalProps> = ({
                   <div className="text-[11px] text-amber-200 flex items-start gap-1.5">
                     <AlertTriangle className="w-3.5 h-3.5 text-amber-400 flex-shrink-0 mt-0.5" />
                     <span>
-                      Phones cannot open <code>localhost</code>. To open the web page on a phone over Wi-Fi, run <code>npm run dev -- --host</code> and set your PC&apos;s LAN IP below (e.g. <code>http://192.168.1.10:5173</code>), or switch to <strong>Phone Text QR</strong>.
+                      Phones cannot open <code>localhost</code>. To open over Wi-Fi, run <code>npm run dev -- --host</code> and set your LAN IP below, or use <strong>Encrypted Offline QR</strong>.
                     </span>
                   </div>
                 )}
@@ -263,6 +363,40 @@ export const PatientQRModal: React.FC<PatientQRModalProps> = ({
                 </div>
               </div>
             )}
+
+            {/* Direct Copyable Payload Preview & Out-of-Band Key Pairing */}
+            <div className="pt-1.5 border-t border-white/[0.06] space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span className="text-slate-400">
+                  Copy into <strong>ED View → Scan Patient QR → Paste Payload</strong> (or upload PNG):
+                </span>
+                {keyFingerprint && (
+                  <button
+                    id="btn-copy-agency-key"
+                    type="button"
+                    onClick={handleCopyAgencyKey}
+                    title="Copy out-of-band AES-256-GCM key to pair another browser or device (never inside QR)"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.1] text-[11px] font-mono text-teal-200"
+                  >
+                    <KeyRound className="w-3 h-3 text-teal-300" />
+                    <span>
+                      {copiedKey
+                        ? 'Agency Key Copied!'
+                        : `Copy AES Key (${keyFingerprint})`}
+                    </span>
+                  </button>
+                )}
+              </div>
+              <input
+                id="qr-active-payload-preview"
+                type="text"
+                readOnly
+                value={activePayload}
+                onFocus={(e) => e.currentTarget.select()}
+                aria-label="Generated QR payload preview"
+                className="w-full bg-[#06090F] border border-white/[0.12] rounded-lg px-2.5 py-1.5 text-[11px] font-mono text-slate-200 select-all"
+              />
+            </div>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-12 gap-5 items-center">
@@ -402,20 +536,18 @@ export const PatientQRModal: React.FC<PatientQRModalProps> = ({
               <button
                 type="button"
                 onClick={handleCopyPayload}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.1] text-xs font-semibold text-slate-200 min-h-[40px]"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-teal-500/20 hover:bg-teal-500/30 border border-teal-400/40 text-xs font-semibold text-teal-200 min-h-[40px]"
               >
-                {copiedRef ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5 text-slate-400" />}
-                <span>{copiedRef ? 'Copied!' : qrFormat === 'text' ? 'Copy Text' : 'Copy Link'}</span>
-              </button>
-
-              <button
-                id="btn-preview-scanned-record"
-                type="button"
-                onClick={() => onOpenScannedHandover(webUrl)}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-gradient-to-r from-teal-400 to-emerald-400 hover:from-teal-300 hover:to-emerald-300 text-slate-950 text-xs font-black uppercase tracking-wide min-h-[40px]"
-              >
-                <span>Preview Scanned Record</span>
-                <ExternalLink className="w-3.5 h-3.5" />
+                {copiedRef ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5 text-teal-300" />}
+                <span>
+                  {copiedRef
+                    ? 'Copied!'
+                    : qrFormat === 'encrypted'
+                    ? 'Copy Encrypted QR'
+                    : qrFormat === 'text'
+                    ? 'Copy Text'
+                    : 'Copy Link'}
+                </span>
               </button>
             </div>
           </div>
