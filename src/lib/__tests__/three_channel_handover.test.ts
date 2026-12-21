@@ -31,9 +31,21 @@ import {
 import {
   DEFAULT_HOSPITAL_NAME,
   DEFAULT_PARAMEDIC_ACTOR,
+  clearProvisionedQRKeys,
+  decodeEncryptedFullInternetHandover,
+  encodeEncryptedFullInternetHandover,
+  generateAndProvisionQRKey,
   generateParamedicPatientQRToken,
+  getAgencyKeyMetadata,
+  isAgencyKeyProvisioned,
+  provisionQRHandoverPassphrase,
   resolveEDScannedQR,
 } from '../qrHandover';
+import {
+  aes256GcmDecryptFallback,
+  aes256GcmEncryptFallback,
+  pbkdf2Sha256Fallback,
+} from '../aesGcmFallback';
 import {
   acknowledgeRadioAlertInED,
   buildCompactRadioAlert,
@@ -411,5 +423,123 @@ describe('F2R Three-Channel Emergency Patient Handover (Scenarios A-F)', () => {
     expect(matched?.hospitalAccepted).toBe(true);
     expect(matched?.reconciled).toBe(true);
     expect(matched?.status).toBe('RECONCILED');
+  });
+
+  it('12. Pure-TS AES-256-GCM & PBKDF2 fallback interoperates byte-for-byte with WebCrypto', async () => {
+    const salt = new TextEncoder().encode('F2R-AGENCY-KEY-V1');
+    const derivedFallback = await pbkdf2Sha256Fallback(
+      new TextEncoder().encode('f2r-shared-secret'),
+      salt,
+      1000,
+      32
+    );
+    expect(derivedFallback.length).toBe(32);
+
+    const key = new Uint8Array(32).map((_, idx) => (idx * 17 + 3) & 0xff);
+    const iv = new Uint8Array(12).map((_, idx) => (idx * 11 + 5) & 0xff);
+    const aad = new Uint8Array(0);
+    const plaintext = new TextEncoder().encode('{"patientId":"PAT-900","encounterId":"ENC-900"}');
+
+    // Encrypt with fallback -> decrypt with WebCrypto
+    const ctFromFallback = aes256GcmEncryptFallback(key, iv, aad, plaintext);
+    const webKey = await globalThis.crypto.subtle.importKey('raw', key, 'AES-GCM', false, [
+      'encrypt',
+      'decrypt',
+    ]);
+    const ptFromWebCrypto = new Uint8Array(
+      await globalThis.crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv },
+        webKey,
+        new Uint8Array(ctFromFallback)
+      )
+    );
+    expect(new TextDecoder().decode(ptFromWebCrypto)).toBe(
+      '{"patientId":"PAT-900","encounterId":"ENC-900"}'
+    );
+
+    // Encrypt with WebCrypto -> decrypt with fallback
+    const ctFromWebCrypto = new Uint8Array(
+      await globalThis.crypto.subtle.encrypt({ name: 'AES-GCM', iv }, webKey, plaintext)
+    );
+    const ptFromFallback = aes256GcmDecryptFallback(key, iv, aad, ctFromWebCrypto);
+    expect(new TextDecoder().decode(ptFromFallback)).toBe(
+      '{"patientId":"PAT-900","encounterId":"ENC-900"}'
+    );
+  });
+
+  it('13. Full Internet handover encrypts/decrypts complete UnifiedClinicalHandoverRecord and rejects missing/mismatched keys', async () => {
+    await provisionQRHandoverPassphrase('shared-hospital-passphrase-1');
+    await ensureActiveShift('PM-101', 'UNIT-01');
+    const pt = await createPatient('MEDIC-01');
+    const prof = await getPatientClinicalProfile(pt.id, pt.encounterId);
+    prof.identification.fullName = 'Full Record Patient';
+    prof.identification.age = 44;
+    prof.emergency.chiefComplaint = 'Severe anaphylaxis';
+    prof.medicalHistory.knownAllergies = 'Penicillin';
+    prof.clinicalAssessment.consciousnessLevel = 'Alert';
+    prof.vitals.push({
+      id: 'v-full-1',
+      recordedAt: new Date().toISOString(),
+      hlcTimestamp: `${Date.now()}:0001:TEST`,
+      bloodPressureSystolic: 96,
+      bloodPressureDiastolic: 60,
+      heartRate: 122,
+      respiratoryRate: 24,
+      spo2: 93,
+      temperature: 37.1,
+      temperatureUnit: 'C',
+      gcs: 15,
+      bloodGlucose: null,
+      source: 'manual',
+    });
+    await savePatientClinicalProfile(prof);
+    await saveRecord(makeMed('m-full-1', pt.id, pt.encounterId, 'Epinephrine', 0.3));
+    const handover = await generateUnifiedClinicalHandover(pt.id, {
+      submit: true,
+      markVerified: true,
+      broadcast: false,
+    });
+
+    const encrypted = await encodeEncryptedFullInternetHandover(handover);
+    expect(encrypted.startsWith('f2_full_')).toBe(true);
+
+    // Decrypt with matching provisioned key preserves complete clinical data
+    const decoded = await decodeEncryptedFullInternetHandover(encrypted);
+    expect(decoded.patientId).toBe(handover.patientId);
+    expect(decoded.encounterId).toBe(handover.encounterId);
+    expect(decoded.clinicalProfile.medicalHistory).toEqual(handover.clinicalProfile.medicalHistory);
+    expect(decoded.clinicalProfile.clinicalAssessment).toEqual(
+      handover.clinicalProfile.clinicalAssessment
+    );
+    expect(decoded.clinicalProfile.vitals.length).toBe(handover.clinicalProfile.vitals.length);
+    expect(decoded.verifiedRecords.length).toBe(handover.verifiedRecords.length);
+    expect(decoded.paramedicNarrative).toBe(handover.paramedicNarrative);
+    expect(decoded.fhirBundle).toBeDefined();
+
+    // Switch ED to a different agency key -> decryption must fail cleanly
+    await provisionQRHandoverPassphrase('different-ed-passphrase-2');
+    await expect(decodeEncryptedFullInternetHandover(encrypted)).rejects.toThrow(
+      /Awaiting secure key provisioning/i
+    );
+
+    // Clear provisioned key -> must fail with Awaiting secure key provisioning
+    clearProvisionedQRKeys({ disableAutoProvision: true });
+    expect(isAgencyKeyProvisioned()).toBe(false);
+    await expect(decodeEncryptedFullInternetHandover(encrypted)).rejects.toThrow(
+      /Awaiting secure key provisioning/i
+    );
+  });
+
+  it('14. Distinguishes random local-ephemeral keys from admin-provisioned agency keys', async () => {
+    clearProvisionedQRKeys();
+    generateAndProvisionQRKey();
+    // Random ephemeral key must NOT be reported as admin-provisioned
+    expect(isAgencyKeyProvisioned()).toBe(false);
+    expect(getAgencyKeyMetadata()?.source).toBe('local-ephemeral');
+
+    const snap = await provisionQRHandoverPassphrase('metro-ems-shared-2026');
+    expect(isAgencyKeyProvisioned()).toBe(true);
+    expect(getAgencyKeyMetadata()?.source).toBe('admin-provisioned');
+    expect(getAgencyKeyMetadata()?.fingerprint).toBe(snap.fingerprint);
   });
 });

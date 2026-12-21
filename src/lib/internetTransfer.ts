@@ -5,8 +5,8 @@ import {
   upsertHospitalIncomingEncounter,
 } from './db';
 import {
-  decodeEncryptedHandoverQRPayload,
-  encodeEncryptedHandoverQRPayload,
+  decodeEncryptedFullInternetHandover,
+  encodeEncryptedFullInternetHandover,
 } from './qrHandover';
 import type {
   InternetQueueItem,
@@ -17,10 +17,31 @@ import type {
 const INTERNET_CHANNEL_NAME = 'f2r_internet_handover_channel';
 const DEFAULT_MAX_ATTEMPTS = 5;
 const BASE_BACKOFF_MS = 2000;
-const AUTH_BEARER_TOKEN = 'f2r-ems-local-authenticated-session';
 
 let simulatedOnlineOverride: boolean | null = null;
 const internetListeners = new Set<(item: InternetQueueItem) => void>();
+
+export interface InternetTransferDiagnostics {
+  lastUploadStatus: number | null;
+  lastRetrievalStatus: number | null;
+  lastTransferError: string | null;
+  lastDecryptionError: string | null;
+  lastEncounterId: string | null;
+  backendReachable: boolean | null;
+}
+
+const diagnosticsState: InternetTransferDiagnostics = {
+  lastUploadStatus: null,
+  lastRetrievalStatus: null,
+  lastTransferError: null,
+  lastDecryptionError: null,
+  lastEncounterId: null,
+  backendReachable: null,
+};
+
+export function getInternetTransferDiagnostics(): InternetTransferDiagnostics {
+  return { ...diagnosticsState };
+}
 
 let bc: BroadcastChannel | null = null;
 if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
@@ -93,7 +114,7 @@ export async function enqueueInternetHandover(
     return existing;
   }
 
-  const { encryptedPayload } = await encodeEncryptedHandoverQRPayload(handover);
+  const encryptedPayload = await encodeEncryptedFullInternetHandover(handover);
   const payloadSha256 = await sha256(encryptedPayload);
   const nowIso = new Date().toISOString();
 
@@ -116,20 +137,23 @@ export async function enqueueInternetHandover(
   return item;
 }
 
-async function tryHttpPostEncryptedEnvelope(item: InternetQueueItem, handover: UnifiedClinicalHandoverRecord): Promise<boolean> {
+async function tryHttpPostEncryptedEnvelope(
+  item: InternetQueueItem,
+  handover: UnifiedClinicalHandoverRecord
+): Promise<{ ok: boolean; status?: number; error?: string; skippedLocalTest?: boolean }> {
   if (typeof fetch !== 'function' || typeof window === 'undefined') {
-    return false;
+    return { ok: false, skippedLocalTest: true };
   }
   // Skip relative HTTP fetch inside test/jsdom without Vite middleware
   if (window.location.origin === 'null' || window.location.protocol === 'file:') {
-    return false;
+    return { ok: false, skippedLocalTest: true };
   }
   try {
     const resp = await fetch('/api/handover', {
       method: 'POST',
+      credentials: 'include',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${AUTH_BEARER_TOKEN}`,
       },
       body: JSON.stringify({
         handoverId: item.handoverId,
@@ -139,12 +163,49 @@ async function tryHttpPostEncryptedEnvelope(item: InternetQueueItem, handover: U
         payloadSha256: item.payloadSha256,
         submittedAt: handover.submittedAt || handover.updatedAt,
         hlcTimestamp: handover.hlcTimestamp,
-        paramedicId: handover.clinicalProfile.paramedicDetails.paramedicId || 'PM-001',
       }),
     });
-    return resp.ok;
-  } catch {
-    return false;
+    diagnosticsState.lastUploadStatus = resp.status;
+    diagnosticsState.lastEncounterId = item.encounterId;
+    diagnosticsState.backendReachable = true;
+    if (resp.ok) {
+      diagnosticsState.lastTransferError = null;
+      console.info('[F2R Handover] Internet upload accepted by server:', {
+        handoverId: item.handoverId,
+        encounterId: item.encounterId,
+        status: resp.status,
+      });
+      return { ok: true, status: resp.status };
+    }
+    console.warn('[F2R Handover] Server rejected Internet upload:', {
+      handoverId: item.handoverId,
+      encounterId: item.encounterId,
+      status: resp.status,
+    });
+    if (resp.status === 401 || resp.status === 403) {
+      diagnosticsState.lastTransferError = 'Authentication expired. Please log in again.';
+      return {
+        ok: false,
+        status: resp.status,
+        error: 'Authentication expired. Please log in again.',
+      };
+    }
+    diagnosticsState.lastTransferError = `Server returned HTTP ${resp.status}.`;
+    return {
+      ok: false,
+      status: resp.status,
+      error: 'Patient record could not be uploaded.',
+    };
+  } catch (err) {
+    diagnosticsState.backendReachable = false;
+    diagnosticsState.lastEncounterId = item.encounterId;
+    diagnosticsState.lastTransferError = err instanceof Error ? err.message : 'Network error';
+    console.warn('[F2R Handover] Internet upload network error:', {
+      handoverId: item.handoverId,
+      encounterId: item.encounterId,
+      error: err instanceof Error ? err.message : 'Network error',
+    });
+    return { ok: false, error: 'Cannot connect to the handover server.' };
   }
 }
 
@@ -187,13 +248,16 @@ export async function transmitInternetQueueItem(
 
   try {
     // Verify decryption & integrity before dispatching to ED
-    const verifiedDecoded = await decodeEncryptedHandoverQRPayload(item.encryptedEnvelope);
+    const verifiedDecoded = await decodeEncryptedFullInternetHandover(item.encryptedEnvelope);
     if (!verifiedDecoded) {
       throw new Error('Encrypted handover envelope failed local integrity check.');
     }
 
     // Attempt authenticated HTTP API post (if Vite server middleware is running)
-    await tryHttpPostEncryptedEnvelope(transmitting, handover);
+    const postResult = await tryHttpPostEncryptedEnvelope(transmitting, handover);
+    if (!postResult.ok && !postResult.skippedLocalTest) {
+      throw new Error(postResult.error || 'Patient record could not be uploaded.');
+    }
 
     // Deliver encrypted envelope to same-origin ED IndexedDB encounter hub (merging by encounterId)
     const v0 = handover.clinicalProfile.vitals[0];
@@ -275,9 +339,9 @@ export async function acknowledgeInternetHandover(
   if (typeof fetch === 'function' && typeof window !== 'undefined' && window.location.origin !== 'null') {
     fetch(`/api/handover/${encodeURIComponent(encounterId)}/ack`, {
       method: 'POST',
+      credentials: 'include',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${AUTH_BEARER_TOKEN}`,
       },
       body: JSON.stringify({ acknowledgedBy }),
     }).catch(() => undefined);
@@ -326,4 +390,266 @@ export async function getInternetQueueItems(): Promise<InternetQueueItem[]> {
   const db = getDB();
   const rows = await db.internetQueue.toArray();
   return rows.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
+/**
+ * Polls `/api/handover/pending` on the ED device, decrypts incoming encrypted envelopes
+ * using the device's provisioned AES-256-GCM key, and imports them into ED IndexedDB.
+ */
+export async function syncPendingInternetHandoversForED(): Promise<number> {
+  if (
+    typeof fetch !== 'function' ||
+    typeof window === 'undefined' ||
+    window.location.origin === 'null' ||
+    window.location.protocol === 'file:'
+  ) {
+    return 0;
+  }
+
+  try {
+    const resp = await fetch('/api/handover/pending', {
+      method: 'GET',
+      credentials: 'include',
+    });
+    diagnosticsState.lastRetrievalStatus = resp.status;
+    diagnosticsState.backendReachable = true;
+    if (!resp.ok) {
+      diagnosticsState.lastTransferError = `ED pending fetch returned HTTP ${resp.status}.`;
+      return 0;
+    }
+
+    const data = (await resp.json()) as {
+      items?: Array<{
+        handoverId: string;
+        patientId: string;
+        encounterId: string;
+        encryptedEnvelope: string;
+        payloadSha256: string;
+        acknowledgedAt?: string;
+        acknowledgedBy?: string;
+        reconciledAt?: string;
+        reconciledBy?: string;
+      }>;
+    };
+
+    const items = data.items ?? [];
+    const db = getDB();
+    let importedCount = 0;
+
+    for (const item of items) {
+      const existing = await db.hospitalIncomingEncounters.get(item.encounterId);
+      if (
+        existing?.fullRecordHandover &&
+        existing.payloadIntegritySha256 === item.payloadSha256 &&
+        Boolean(existing.reconciled) === Boolean(item.reconciledAt) &&
+        Boolean(existing.alertAcknowledged) === Boolean(item.acknowledgedAt)
+      ) {
+        continue;
+      }
+
+      try {
+        diagnosticsState.lastEncounterId = item.encounterId;
+        const decodedHandover = await decodeEncryptedFullInternetHandover(item.encryptedEnvelope);
+        diagnosticsState.lastDecryptionError = null;
+
+        const v0 = decodedHandover.clinicalProfile.vitals[0];
+        await upsertHospitalIncomingEncounter({
+          encounterId: item.encounterId,
+          patientId: decodedHandover.patientId,
+          patientRef: decodedHandover.patientId,
+          receivedThrough: 'internet',
+          priority: derivePriorityFromHandover(decodedHandover),
+          essentialVitals: v0
+            ? {
+                bp:
+                  v0.bloodPressureSystolic !== null || v0.bloodPressureDiastolic !== null
+                    ? `${v0.bloodPressureSystolic ?? '--'}/${v0.bloodPressureDiastolic ?? '--'}`
+                    : undefined,
+                hr: v0.heartRate ?? undefined,
+                o2: v0.spo2 ?? undefined,
+                gcs: v0.gcs ?? undefined,
+              }
+            : undefined,
+          status: item.reconciledAt
+            ? 'RECONCILED'
+            : item.acknowledgedAt
+            ? 'ACCEPTED'
+            : 'FULL_RECORD_RECEIVED',
+          alertStatus: item.acknowledgedAt ? 'Acknowledged' : 'Received',
+          fullRecordStatus: 'Received',
+          decryptionVerified: true,
+          fullRecordHandover: decodedHandover,
+          payloadIntegritySha256: item.payloadSha256,
+          auditEvent: 'INTERNET_CROSS_DEVICE_IMPORTED',
+          auditDetail: `Imported & decrypted complete handover ${item.handoverId} from backend.`,
+        });
+        importedCount++;
+        console.info('[F2R Handover] ED imported full record from backend:', {
+          encounterId: item.encounterId,
+          handoverId: item.handoverId,
+        });
+      } catch (err) {
+        const rawErr =
+          err instanceof Error
+            ? err.message
+            : 'Awaiting secure key provisioning: unable to decrypt incoming handover.';
+        const clinicalErr =
+          'This device is not authorized for secure handover. Please contact your system administrator.';
+        diagnosticsState.lastEncounterId = item.encounterId;
+        diagnosticsState.lastDecryptionError = rawErr;
+        await upsertHospitalIncomingEncounter({
+          encounterId: item.encounterId,
+          patientId: item.patientId || item.encounterId,
+          patientRef: item.patientId || item.encounterId,
+          receivedThrough: 'internet',
+          status: 'TRANSFER_FAILED',
+          // Backend delivered the encrypted envelope; only decryption failed
+          alertStatus: existing?.alertAcknowledged ? 'Acknowledged' : 'Received',
+          fullRecordStatus: 'Failed',
+          decryptionVerified: false,
+          decryptionError: clinicalErr,
+          payloadIntegritySha256: item.payloadSha256,
+          auditEvent: 'INTERNET_DECRYPT_FAILED',
+          auditDetail: rawErr,
+        });
+        console.warn('[F2R Handover] ED decryption failed for incoming envelope:', {
+          encounterId: item.encounterId,
+          error: rawErr,
+        });
+      }
+    }
+
+    return importedCount;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Notifies the backend when ED accepts & reconciles an encounter so the Paramedic device
+ * sees Stage 6 & 7 (`ED Accepted`, `Reconciled`) across devices.
+ */
+export async function notifyServerEDReconcile(encounterId: string): Promise<void> {
+  if (
+    typeof fetch !== 'function' ||
+    typeof window === 'undefined' ||
+    window.location.origin === 'null' ||
+    window.location.protocol === 'file:'
+  ) {
+    return;
+  }
+  try {
+    const resp = await fetch(`/api/handover/${encodeURIComponent(encounterId)}/reconcile`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    if (resp.ok) {
+      console.info('[F2R Handover] ED reconciliation synced to server:', { encounterId });
+    }
+  } catch {
+    // ignore offline error
+  }
+}
+
+/**
+ * Polls `/api/handover/:encounterId/status` on the Paramedic device so ED acknowledgements
+ * and reconciliations from another device update the Paramedic 7-stage tracker.
+ */
+export async function syncParamedicEncounterStatuses(encounterId: string): Promise<boolean> {
+  if (
+    !encounterId ||
+    typeof fetch !== 'function' ||
+    typeof window === 'undefined' ||
+    window.location.origin === 'null' ||
+    window.location.protocol === 'file:'
+  ) {
+    return false;
+  }
+  try {
+    const resp = await fetch(`/api/handover/${encodeURIComponent(encounterId)}/status`, {
+      method: 'GET',
+      credentials: 'include',
+    });
+    if (!resp.ok) return false;
+    const st = (await resp.json()) as {
+      internetReceived: boolean;
+      internetAcked: boolean;
+      internetAcknowledgedBy?: string;
+      reconciled: boolean;
+      reconciledBy?: string;
+      radioReceived: boolean;
+      radioAcked: boolean;
+      radioAcknowledgedBy?: string;
+    };
+
+    const db = getDB();
+    let changed = false;
+    const nowIso = new Date().toISOString();
+
+    if (st.internetAcked) {
+      const qRows = await db.internetQueue.where('encounterId').equals(encounterId).toArray();
+      for (const q of qRows) {
+        if (q.status !== 'DELIVERED') {
+          await db.internetQueue.put({
+            ...q,
+            status: 'DELIVERED',
+            deliveredAt: q.deliveredAt || nowIso,
+            acknowledgedBy: st.internetAcknowledgedBy || 'ED Physician',
+            updatedAt: nowIso,
+          });
+          changed = true;
+        }
+      }
+    }
+
+    if (st.radioAcked) {
+      const rRows = await db.radioQueue.where('encounterId').equals(encounterId).toArray();
+      for (const r of rRows) {
+        if (r.status !== 'ACKNOWLEDGED') {
+          await db.radioQueue.put({
+            ...r,
+            status: 'ACKNOWLEDGED',
+            acknowledgedAt: r.acknowledgedAt || nowIso,
+            acknowledgedBy: st.radioAcknowledgedBy || 'ED Physician',
+            updatedAt: nowIso,
+          });
+          changed = true;
+        }
+      }
+    }
+
+    const enc = await db.hospitalIncomingEncounters.get(encounterId);
+    if (enc) {
+      const nextAcked = Boolean(enc.alertAcknowledged || st.internetAcked || st.radioAcked);
+      const nextAccepted = Boolean(enc.hospitalAccepted || st.reconciled || st.internetAcked);
+      const nextReconciled = Boolean(enc.reconciled || st.reconciled);
+      if (
+        nextAcked !== Boolean(enc.alertAcknowledged) ||
+        nextAccepted !== Boolean(enc.hospitalAccepted) ||
+        nextReconciled !== Boolean(enc.reconciled)
+      ) {
+        await db.hospitalIncomingEncounters.put({
+          ...enc,
+          alertAcknowledged: nextAcked,
+          hospitalAccepted: nextAccepted,
+          reconciled: nextReconciled,
+          status: nextReconciled
+            ? 'RECONCILED'
+            : nextAccepted
+            ? 'ACCEPTED'
+            : nextAcked
+            ? 'AWAITING_FULL_RECORD'
+            : enc.status,
+          updatedAt: nowIso,
+        });
+        changed = true;
+      }
+    }
+
+    return changed;
+  } catch {
+    return false;
+  }
 }
