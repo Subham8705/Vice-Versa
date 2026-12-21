@@ -1,20 +1,9 @@
-import fs from 'node:fs';
-import path from 'node:path';
-import { execFileSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import { VitePWA } from 'vite-plugin-pwa';
 import { noiseSuppressionAudioWorkletVitePlugin } from '@workadventure/noise-suppression/vite';
 
-const PROJECT_ROOT = path.dirname(fileURLToPath(import.meta.url));
 const CLOUDFLARE_MAX_ASSET_BYTES = 24 * 1024 * 1024; // Strictly under Cloudflare Pages 25 MiB limit
-const MEDASR_CHUNKS_CACHE_DIR = path.resolve(
-  PROJECT_ROOT,
-  'node_modules/.cache/f2r-medasr/chunks'
-);
-const MEDASR_PUBLIC_BASE_PATH = '/models/medasr-780221e4';
-const MEDASR_MAX_CHUNK_BYTES = 20 * 1024 * 1024;
 
 /**
  * Strips oversized ONNX Runtime .wasm binaries from Rollup/Rolldown output bundles
@@ -216,100 +205,12 @@ function f2rHandoverApiMiddleware(): Plugin {
   };
 }
 
-function medasrChunksPlugin(): Plugin {
-  const mimeFor = (fileName: string) =>
-    fileName.endsWith('.json')
-      ? 'application/json; charset=utf-8'
-      : 'application/octet-stream';
-
-  return {
-    name: 'f2r-medasr-chunks',
-    configureServer(server) {
-      server.middlewares.use(MEDASR_PUBLIC_BASE_PATH, (req, res, next) => {
-        if (req.method !== 'GET' && req.method !== 'HEAD') {
-          next();
-          return;
-        }
-        const rel = decodeURIComponent((req.url || '/').split('?')[0]).replace(/^\/+/, '');
-        if (!rel || rel.includes('..') || rel.includes('/') || rel.includes('\\')) {
-          res.statusCode = 404;
-          res.end('Not found');
-          return;
-        }
-        const target = path.join(MEDASR_CHUNKS_CACHE_DIR, rel);
-        if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
-          res.statusCode = 404;
-          res.end('MedASR local chunk cache not present; using dev fallback.');
-          return;
-        }
-        const stat = fs.statSync(target);
-        res.statusCode = 200;
-        res.setHeader('Content-Type', mimeFor(rel));
-        res.setHeader('Content-Length', String(stat.size));
-        res.setHeader('Cache-Control', rel.endsWith('.bin') ? 'public, max-age=31536000, immutable' : 'no-cache');
-        if (req.method === 'HEAD') {
-          res.end();
-          return;
-        }
-        fs.createReadStream(target).pipe(res);
-      });
-    },
-    buildStart() {
-      const manifestPath = path.join(MEDASR_CHUNKS_CACHE_DIR, 'manifest.json');
-      if (!fs.existsSync(manifestPath)) {
-        execFileSync(
-          process.execPath,
-          [path.resolve(PROJECT_ROOT, 'scripts/prepare-medasr-chunks.mjs')],
-          { stdio: 'inherit' }
-        );
-      }
-    },
-    writeBundle(outputOptions) {
-      const outDir = outputOptions.dir
-        ? path.resolve(outputOptions.dir)
-        : path.resolve(PROJECT_ROOT, 'dist');
-      const manifestPath = path.join(MEDASR_CHUNKS_CACHE_DIR, 'manifest.json');
-      if (!fs.existsSync(manifestPath)) {
-        throw new Error(
-          `MedASR chunk manifest missing at ${manifestPath}. Run scripts/prepare-medasr-chunks.mjs first.`
-        );
-      }
-
-      const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
-        chunks?: Array<{ file: string; bytes: number }>;
-      };
-      if (!Array.isArray(manifest.chunks) || manifest.chunks.length === 0) {
-        throw new Error('Invalid MedASR chunk manifest.');
-      }
-
-      const targetDir = path.join(outDir, 'models', 'medasr-780221e4');
-      fs.mkdirSync(targetDir, { recursive: true });
-      fs.copyFileSync(manifestPath, path.join(targetDir, 'manifest.json'));
-
-      for (const chunk of manifest.chunks) {
-        const srcChunk = path.join(MEDASR_CHUNKS_CACHE_DIR, chunk.file);
-        if (!fs.existsSync(srcChunk)) {
-          throw new Error(`Missing MedASR chunk file: ${srcChunk}`);
-        }
-        const stat = fs.statSync(srcChunk);
-        if (stat.size > MEDASR_MAX_CHUNK_BYTES) {
-          throw new Error(
-            `MedASR chunk ${chunk.file} exceeds 20 MiB (${stat.size} bytes).`
-          );
-        }
-        fs.copyFileSync(srcChunk, path.join(targetDir, chunk.file));
-      }
-    },
-  };
-}
-
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [
     react(),
     noiseSuppressionAudioWorkletVitePlugin(),
     f2rHandoverApiMiddleware(),
-    medasrChunksPlugin(),
     excludeOversizedOrtWasm(),
     VitePWA({
       registerType: 'autoUpdate',
@@ -338,7 +239,7 @@ export default defineConfig({
       },
       workbox: {
         globPatterns: ['**/*.{js,css,html,ico,png,svg}'],
-        globIgnores: ['**/ort-wasm*.wasm', '**/*.onnx', '**/deepfilternet*', '**/noiseSuppression*', '**/models/**'],
+        globIgnores: ['**/ort-wasm*.wasm', '**/*.onnx', '**/deepfilternet*', '**/noiseSuppression*'],
         runtimeCaching: [
           {
             urlPattern:

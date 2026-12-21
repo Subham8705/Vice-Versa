@@ -1,8 +1,7 @@
 import {
   MEDASR_TOTAL_BYTES,
   ensureMedAsrAssetsCached,
-  readCachedMedAsrModelBytes,
-  readCachedMedAsrSmallAssetBuffer,
+  readCachedMedAsrAssetBuffer,
 } from '../lib/medasrAssets';
 import type { MedAsrProgressInfo } from '../lib/medasrTypes';
 
@@ -67,11 +66,7 @@ let lastPostedPercent = -1;
 let lastPostedPhase = '';
 
 function postProgress(info: MedAsrProgressInfo) {
-  if (
-    info.phase === 'downloading' ||
-    info.percent !== lastPostedPercent ||
-    info.phase !== lastPostedPhase
-  ) {
+  if (info.percent !== lastPostedPercent || info.phase !== lastPostedPhase) {
     lastPostedPercent = info.percent;
     lastPostedPhase = info.phase;
     workerSelf.postMessage({ type: 'progress', info });
@@ -107,7 +102,7 @@ function formatMedAsrTranscript(rawText: string): string {
 }
 
 async function createMedAsrRecognizer(): Promise<OfflineRecognizerLike> {
-  const { modelBytes: downloadedModelBytes } = await ensureMedAsrAssetsCached((info) => {
+  await ensureMedAsrAssetsCached((info) => {
     postProgress(info);
   });
 
@@ -116,19 +111,17 @@ async function createMedAsrRecognizer(): Promise<OfflineRecognizerLike> {
     percent: 100,
     loadedBytes: MEDASR_TOTAL_BYTES,
     totalBytes: MEDASR_TOTAL_BYTES,
-    bytesPerSec: 0,
-    etaSeconds: null,
   });
 
   const [glueBuf, asrBuf] = await Promise.all([
-    readCachedMedAsrSmallAssetBuffer('wasmGlueJs'),
-    readCachedMedAsrSmallAssetBuffer('asrApiJs'),
+    readCachedMedAsrAssetBuffer('wasmGlueJs'),
+    readCachedMedAsrAssetBuffer('asrApiJs'),
   ]);
 
   const decoder = new TextDecoder('utf-8');
   const wasmGlueCode = decoder.decode(glueBuf);
   const asrApiCode = decoder.decode(asrBuf);
-  let wasmBuf: ArrayBuffer | null = await readCachedMedAsrSmallAssetBuffer('wasmBinary');
+  let wasmBuf: ArrayBuffer | null = await readCachedMedAsrAssetBuffer('wasmBinary');
 
   const runtimeModule = await new Promise<EmscriptenModuleLike>((resolve, reject) => {
     const mod: EmscriptenModuleLike = {
@@ -189,7 +182,7 @@ async function createMedAsrRecognizer(): Promise<OfflineRecognizerLike> {
   }
 
   {
-    const tokensBuf = await readCachedMedAsrSmallAssetBuffer('tokens');
+    const tokensBuf = await readCachedMedAsrAssetBuffer('tokens');
     runtimeModule.FS_createDataFile(
       '/medasr',
       'tokens.txt',
@@ -201,11 +194,11 @@ async function createMedAsrRecognizer(): Promise<OfflineRecognizerLike> {
   }
 
   {
-    const modelBytes = downloadedModelBytes ?? (await readCachedMedAsrModelBytes());
+    const modelBuf = await readCachedMedAsrAssetBuffer('modelOnnx');
     runtimeModule.FS_createDataFile(
       '/medasr',
       'model.int8.onnx',
-      modelBytes,
+      new Uint8Array(modelBuf),
       true,
       true,
       true

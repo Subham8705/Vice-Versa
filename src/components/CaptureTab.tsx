@@ -317,23 +317,8 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
   const isPreparingSpeech =
     medAsrState.status === 'downloading' || medAsrState.status === 'initializing';
 
-  const loadedMbText = (medAsrState.loadedBytes / (1024 * 1024)).toFixed(1);
+  const loadedMb = Math.round(medAsrState.loadedBytes / (1024 * 1024));
   const totalMb = Math.max(1, Math.round(medAsrState.totalBytes / (1024 * 1024)));
-  const speedText =
-    medAsrState.bytesPerSec >= 1024 * 1024
-      ? `${(medAsrState.bytesPerSec / (1024 * 1024)).toFixed(1)} MB/s`
-      : medAsrState.bytesPerSec >= 1024
-      ? `${Math.round(medAsrState.bytesPerSec / 1024)} KB/s`
-      : '';
-  const etaText =
-    medAsrState.etaSeconds != null
-      ? medAsrState.etaSeconds >= 60
-        ? `~${Math.floor(medAsrState.etaSeconds / 60)}m ${medAsrState.etaSeconds % 60}s left`
-        : `~${medAsrState.etaSeconds}s left`
-      : '';
-  const downloadDetail = [`${loadedMbText}/${totalMb} MB`, speedText, etaText]
-    .filter(Boolean)
-    .join(' · ');
 
   const speechStatusPillText = isListening
     ? 'Recording'
@@ -1314,13 +1299,11 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
                         <span className="text-teal-700 font-semibold">Transcribing offline...</span>
                       ) : medAsrState.status === 'downloading' ? (
                         <span className="text-sky-700 font-semibold">
-                          Downloading MedASR... {medAsrState.progress}% ({downloadDetail})
+                          Downloading MedASR... {medAsrState.progress}% ({loadedMb}/{totalMb} MB)
                         </span>
                       ) : medAsrState.status === 'initializing' ? (
                         <span className="text-sky-700 font-semibold">
-                          {medAsrState.progress === 99
-                            ? 'Verifying & loading offline MedASR...'
-                            : 'Loading offline MedASR...'}
+                          Loading offline MedASR...
                         </span>
                       ) : medAsrState.status === 'offline_ready' ? (
                         'Tap to Speak · Offline Ready'

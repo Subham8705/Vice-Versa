@@ -11,8 +11,6 @@ export interface MedAsrProgressInfo {
   percent: number;
   loadedBytes: number;
   totalBytes: number;
-  bytesPerSec?: number;
-  etaSeconds?: number | null;
   currentFile?: string;
 }
 
@@ -21,8 +19,6 @@ export interface MedAsrReadinessSnapshot {
   progress: number;
   loadedBytes: number;
   totalBytes: number;
-  bytesPerSec: number;
-  etaSeconds: number | null;
   modelLoadedInWorker: boolean;
   lastError: string | null;
 }
