@@ -76,6 +76,34 @@ export function clearOfflineSessionMeta(): void {
   }
 }
 
+/**
+ * Instant one-click Demo Log In for evaluators/visitors without requiring backend credentials.
+ */
+export function signInDemo(role: AppAuthRole = 'PARAMEDIC'): {
+  ok: true;
+  user: AuthenticatedUser;
+  session: AuthSessionMeta;
+} {
+  const now = Date.now();
+  const isED = role === 'ED';
+  const user: AuthenticatedUser = {
+    userId: isED ? 'demo-ed-01' : 'demo-medic-01',
+    fullName: isED ? 'Demo ED Clinician' : 'Demo Paramedic',
+    email: isED ? 'demo.ed@f2r.local' : 'demo.medic@f2r.local',
+    role,
+    organisationId: isED ? 'ED-TRAUMA-1' : 'MEDIC-04',
+    staffId: isED ? 'ED-DEMO-01' : 'EMS-DEMO-04',
+    status: 'Active',
+  };
+  const session: AuthSessionMeta = {
+    sessionId: `demo-session-${now}`,
+    expiresAt: new Date(now + 8 * 60 * 60 * 1000).toISOString(),
+    idleExpiresAt: new Date(now + 2 * 60 * 60 * 1000).toISOString(),
+  };
+  saveOfflineSessionMeta(user, session);
+  return { ok: true, user, session };
+}
+
 export async function fetchCurrentSession(): Promise<AuthStateSnapshot> {
   try {
     const resp = await fetch('/api/auth/me', {

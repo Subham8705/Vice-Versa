@@ -17,6 +17,7 @@ import {
   registerAccount,
   requestPasswordReset,
   signInWithCredentials,
+  signInDemo,
   type AppAuthRole,
   type AuthenticatedUser,
   type AuthSessionMeta,
@@ -463,6 +464,24 @@ export const SignInPage: React.FC<SignInPageProps> = ({ onSignedIn }) => {
               </form>
 
               <div className="pt-3 border-t border-slate-100 space-y-2">
+                <button
+                  id="btn-demo-login"
+                  type="button"
+                  onClick={() => {
+                    const demo = signInDemo(selectedWorkspace);
+                    onSignedIn(
+                      demo.user,
+                      demo.session,
+                      `Signed in as ${demo.user.fullName} (Demo Mode).`
+                    );
+                  }}
+                  className="w-full h-10 rounded-lg border border-teal-300 bg-teal-50 hover:bg-teal-100 text-teal-900 text-xs font-bold flex items-center justify-center gap-1.5 transition-colors"
+                >
+                  <ShieldCheck className="w-4 h-4 text-teal-600" />
+                  <span>
+                    Demo Log In ({selectedWorkspace === 'PARAMEDIC' ? 'Paramedic' : 'Emergency Dept'})
+                  </span>
+                </button>
                 <button
                   id="btn-open-register"
                   type="button"
