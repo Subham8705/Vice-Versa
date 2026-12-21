@@ -8,6 +8,7 @@ import {
   SESSION_COOKIE_NAME,
   type AccountStatus,
 } from './server/authServer.js';
+import { noiseSuppressionAudioWorkletVitePlugin } from '@workadventure/noise-suppression/vite';
 
 const CLOUDFLARE_MAX_ASSET_BYTES = 24 * 1024 * 1024; // Strictly under Cloudflare Pages 25 MiB limit
 
@@ -606,6 +607,7 @@ export default defineConfig(({ mode }) => ({
   plugins: [
     ...(mode === 'https' || process.env.F2R_HTTPS === '1' ? [basicSsl()] : []),
     react(),
+    noiseSuppressionAudioWorkletVitePlugin(),
     f2rHandoverApiMiddleware(),
     excludeOversizedOrtWasm(),
     VitePWA({
@@ -635,8 +637,23 @@ export default defineConfig(({ mode }) => ({
       },
       workbox: {
         globPatterns: ['**/*.{js,css,html,ico,png,svg}'],
-        globIgnores: ['**/ort-wasm*.wasm', '**/*.onnx'],
+        globIgnores: ['**/ort-wasm*.wasm', '**/*.onnx', '**/deepfilternet*', '**/noiseSuppression*'],
         runtimeCaching: [
+          {
+            urlPattern:
+              /\/assets\/(?:deepfilternet|noiseSuppression|df_bg|DeepFilterNet3)[^/]*\.(?:js|wasm|gz)$/i,
+            handler: 'CacheFirst',
+            options: {
+              cacheName: 'f2r-deepfilternet-v1',
+              expiration: {
+                maxEntries: 8,
+                maxAgeSeconds: 60 * 60 * 24 * 365,
+              },
+              cacheableResponse: {
+                statuses: [0, 200],
+              },
+            },
+          },
           {
             urlPattern:
               /^https:\/\/cdn\.jsdelivr\.net\/npm\/(?:onnxruntime-web|@xenova\/transformers|@huggingface\/transformers)@.*\/dist\/.*\.(?:wasm|mjs|js)$/i,

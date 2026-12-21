@@ -54,11 +54,16 @@ import { markQrGeneratedForEncounter } from '../lib/handoverManager';
 import { computeDeterministicEventId, nextHLCTimestamp } from '../lib/hlc';
 import { formatTimeHHMM, formatInterventionDisplay, buildFHIRMedicationAdministration } from '../lib/fhir';
 import {
-  checkMedAsrReady,
+  getMedAsrSnapshot,
+  inspectMedAsrReadiness,
+  prepareMedAsr,
+  subscribeMedAsrState,
   startRecording,
   stopAndTranscribe,
   cancelRecording,
+  type MedAsrReadinessSnapshot,
 } from '../lib/medasrStt';
+import { useNetworkStatus } from '../lib/useNetworkStatus';
 import { DraftClinicalNoteCard } from './DraftClinicalNoteCard';
 import { PatientQRModal } from './PatientQRModal';
 
@@ -116,8 +121,13 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
 }) => {
   const [inputText, setInputText] = useState('');
   const [isListening, setIsListening] = useState(false);
+  const [isStartingMic, setIsStartingMic] = useState(false);
   const [isTranscribing, setIsTranscribing] = useState(false);
   const [speechError, setSpeechError] = useState<string | null>(null);
+  const [medAsrState, setMedAsrState] = useState<MedAsrReadinessSnapshot>(() =>
+    getMedAsrSnapshot()
+  );
+  const { isOnline } = useNetworkStatus();
   const [isProcessingAI, setIsProcessingAI] = useState(false);
   const [clockNow, setClockNow] = useState(() => new Date());
 
@@ -294,35 +304,96 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
     initNERPipeline().catch(() => undefined);
   }, []);
 
-  // Ensure any active microphone stream is released on unmount
+  // Subscribe to on-device MedASR readiness and clean up microphone on unmount
   useEffect(() => {
+    const unsubscribe = subscribeMedAsrState(setMedAsrState);
+    void inspectMedAsrReadiness();
     return () => {
+      unsubscribe();
       cancelRecording();
     };
   }, []);
 
+  const isPreparingSpeech =
+    medAsrState.status === 'downloading' || medAsrState.status === 'initializing';
+
+  const loadedMb = Math.round(medAsrState.loadedBytes / (1024 * 1024));
+  const totalMb = Math.max(1, Math.round(medAsrState.totalBytes / (1024 * 1024)));
+
+  const speechStatusPillText = isListening
+    ? 'Recording'
+    : isTranscribing
+    ? 'Transcribing...'
+    : medAsrState.status === 'downloading'
+    ? `Downloading ${medAsrState.progress}%`
+    : medAsrState.status === 'initializing'
+    ? 'Loading Offline Speech...'
+    : medAsrState.status === 'offline_ready'
+    ? 'Offline Speech Ready'
+    : medAsrState.status === 'needs_download'
+    ? 'Model Download Needed'
+    : medAsrState.status === 'error'
+    ? 'Speech Unavailable'
+    : 'Checking Speech...';
+
+  const speechStatusPillClass = isListening
+    ? 'bg-rose-50 text-rose-700 border-rose-200'
+    : isTranscribing || isPreparingSpeech
+    ? 'bg-sky-50 text-sky-700 border-sky-200'
+    : medAsrState.status === 'offline_ready'
+    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+    : medAsrState.status === 'needs_download' || medAsrState.status === 'error'
+    ? 'bg-amber-50 text-amber-800 border-amber-200'
+    : 'bg-white text-slate-600 border-slate-200/80';
+
+  const speechStatusDotClass = isListening
+    ? 'bg-rose-500 animate-ping'
+    : isTranscribing || isPreparingSpeech
+    ? 'bg-sky-500 animate-pulse'
+    : medAsrState.status === 'offline_ready'
+    ? 'bg-emerald-500'
+    : medAsrState.status === 'needs_download' || medAsrState.status === 'error'
+    ? 'bg-amber-500'
+    : 'bg-slate-400';
+
   const toggleListening = async () => {
-    if (isTranscribing) return;
+    if (isTranscribing || isPreparingSpeech || isStartingMic) return;
 
     if (!isListening) {
       setSpeechError(null);
       try {
-        const ready = await checkMedAsrReady();
-        if (!ready) {
-          throw new Error(
-            'Local MedASR service is not ready at 127.0.0.1:8765 — start the Windows MedASR server or type your note instead'
-          );
+        const current = await inspectMedAsrReadiness();
+        if (current.status !== 'offline_ready') {
+          await prepareMedAsr();
+          return;
         }
+
+        setIsStartingMic(true);
         await startRecording();
         setIsListening(true);
+
+        if (!current.modelLoadedInWorker) {
+          void prepareMedAsr().catch((err) => {
+            cancelRecording();
+            setIsListening(false);
+            const msg =
+              err instanceof Error && err.message
+                ? err.message
+                : "Offline speech engine couldn't load — type your note instead";
+            setSpeechError(msg);
+          });
+        }
       } catch (err) {
         console.warn('Start microphone error:', err);
+        cancelRecording();
         setIsListening(false);
         const message =
           err instanceof Error && err.message
             ? err.message
             : "Voice isn't available right now, type your note instead";
         setSpeechError(message);
+      } finally {
+        setIsStartingMic(false);
       }
     } else {
       setIsListening(false);
@@ -334,8 +405,8 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
         console.info('[F2R MedASR STT]', {
           model,
           latencyMs,
-          durationSec,
-          transcript: text,
+          durationSec: Number(durationSec.toFixed(2)),
+          hasText: Boolean(text),
         });
 
         if (text) {
@@ -1150,24 +1221,10 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
               Record Clinical Entry
             </h2>
             <span
-              className={`text-[11px] font-semibold px-2.5 py-1 rounded-full border inline-flex items-center gap-1.5 ${
-                isListening
-                  ? 'bg-rose-50 text-rose-700 border-rose-200'
-                  : isTranscribing
-                  ? 'bg-sky-50 text-sky-700 border-sky-200'
-                  : 'bg-white text-slate-600 border-slate-200/80'
-              }`}
+              className={`text-[11px] font-semibold px-2.5 py-1 rounded-full border inline-flex items-center gap-1.5 ${speechStatusPillClass}`}
             >
-              <span
-                className={`w-1.5 h-1.5 rounded-full ${
-                  isListening
-                    ? 'bg-rose-500 animate-ping'
-                    : isTranscribing
-                    ? 'bg-sky-500 animate-pulse'
-                    : 'bg-emerald-500'
-                }`}
-              />
-              {isListening ? 'Recording' : isTranscribing ? 'Transcribing...' : 'Voice Ready'}
+              <span className={`w-1.5 h-1.5 rounded-full ${speechStatusDotClass}`} />
+              {speechStatusPillText}
             </span>
           </div>
 
@@ -1198,13 +1255,21 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
                     <button
                       id="mic-button"
                       onClick={toggleListening}
-                      disabled={isTranscribing}
+                      disabled={isTranscribing || isPreparingSpeech || isStartingMic}
                       aria-label={
                         isListening
                           ? 'Stop recording voice note'
                           : isTranscribing
                           ? 'Processing voice note'
-                          : 'Start recording voice note'
+                          : isStartingMic
+                          ? 'Preparing microphone and noise suppression'
+                          : medAsrState.status === 'downloading'
+                          ? `Downloading offline MedASR model (${medAsrState.progress}%)`
+                          : medAsrState.status === 'initializing'
+                          ? 'Loading offline MedASR engine'
+                          : medAsrState.status === 'offline_ready'
+                          ? 'Start recording voice note (Offline MedASR ready)'
+                          : 'Download offline MedASR speech model'
                       }
                       className={`relative ${
                         extracted ? 'w-14 h-14 sm:w-16 sm:h-16' : 'w-16 h-16 sm:w-20 sm:h-20'
@@ -1216,7 +1281,11 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
                           : 'bg-gradient-to-tr from-teal-700 via-teal-600 to-cyan-500 text-white hover:brightness-105 shadow-teal-700/30 ring-4 ring-teal-500/10'
                       }`}
                     >
-                      {isListening ? <MicOff className="w-6 h-6" /> : <Mic className="w-6 h-6" />}
+                      {isListening ? (
+                        <MicOff className="w-6 h-6" />
+                      ) : (
+                        <Mic className={`w-6 h-6 ${isPreparingSpeech || isStartingMic ? 'animate-pulse' : ''}`} />
+                      )}
                     </button>
                   </div>
 
@@ -1224,10 +1293,30 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
                     <span className="text-xs font-semibold text-slate-700 block leading-snug">
                       {isListening ? (
                         <span className="text-rose-700 font-bold">Listening... Tap to stop</span>
+                      ) : isStartingMic ? (
+                        <span className="text-sky-700 font-semibold">Starting mic...</span>
                       ) : isTranscribing ? (
-                        <span className="text-teal-700 font-semibold">Transcribing locally...</span>
+                        <span className="text-teal-700 font-semibold">Transcribing offline...</span>
+                      ) : medAsrState.status === 'downloading' ? (
+                        <span className="text-sky-700 font-semibold">
+                          Downloading MedASR... {medAsrState.progress}% ({loadedMb}/{totalMb} MB)
+                        </span>
+                      ) : medAsrState.status === 'initializing' ? (
+                        <span className="text-sky-700 font-semibold">
+                          Loading offline MedASR...
+                        </span>
+                      ) : medAsrState.status === 'offline_ready' ? (
+                        'Tap to Speak · Offline Ready'
+                      ) : medAsrState.status === 'needs_download' ? (
+                        isOnline ? (
+                          'Tap to Download MedASR (~158 MB, once)'
+                        ) : (
+                          'Offline · Connect once for MedASR (~158 MB)'
+                        )
+                      ) : medAsrState.status === 'error' ? (
+                        'Retry MedASR Setup'
                       ) : (
-                        'Tap to Speak'
+                        'Checking Offline Speech...'
                       )}
                     </span>
                   </div>

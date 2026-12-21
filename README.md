@@ -182,3 +182,15 @@ npm run preview -- --port 4173 --host
 ✓ src/lib/__tests__/e2e_journey.test.ts (1 test)
   ✓ Full end-to-end user journey simulation
 ```
+
+---
+
+## 6. On-Device Speech Recognition (MedASR) & Model Attribution
+
+F2R performs voice transcription completely on-device inside a Web Worker using WebAssembly, keeping all patient audio on the user's device:
+
+- **Speech Model**: [`sherpa-onnx-medasr-ctc-en-int8-2025-12-25`](https://huggingface.co/csukuangfj/sherpa-onnx-medasr-ctc-en-int8-2025-12-25) exported from Google [MedASR](https://github.com/Google-Health/medasr) (~158 MB total first-time download including runtime WASM, SHA-256 verified and stored in persistent browser `CacheStorage` for offline launches).
+- **WASM Inference Runtime**: [`k2-fsa/sherpa-onnx`](https://github.com/k2-fsa/sherpa-onnx) WebAssembly API (Apache-2.0).
+- **On-Device Noise Suppression**: [`@workadventure/noise-suppression`](https://github.com/workadventure/noise-suppression) (`MIT`, DeepFilterNet3 `AudioWorklet` at 48 kHz, loaded lazily and cached in `f2r-deepfilternet-v1` with raw-microphone fallback if unsupported or initialization fails).
+
+**Notice**: HAI-DEF is provided under and subject to the Health AI Developer Foundations Terms of Use found at https://developers.google.com/health-ai-developer-foundations/terms (including Section 3.2 Use Restrictions and the [HAI-DEF Prohibited Use Policy](https://developers.google.com/health-ai-developer-foundations/prohibited-use-policy)). Users are responsible for complying with applicable Health Regulatory Authorization and clinical-use requirements.
