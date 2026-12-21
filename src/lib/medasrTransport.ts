@@ -45,6 +45,8 @@ export class BrowserWasmMedAsrTransport implements MedAsrTransport {
     progress: 0,
     loadedBytes: 0,
     totalBytes: MEDASR_TOTAL_BYTES,
+    bytesPerSec: 0,
+    etaSeconds: null,
     modelLoadedInWorker: false,
     lastError: null,
   };
@@ -91,22 +93,27 @@ export class BrowserWasmMedAsrTransport implements MedAsrTransport {
           if (!msg) return;
 
           if (msg.type === 'progress') {
-            const { phase, percent, loadedBytes, totalBytes } = msg.info;
+            const { phase, percent, loadedBytes, totalBytes, bytesPerSec, etaSeconds } =
+              msg.info;
             if (phase === 'ready') {
               this.updateSnapshot({
                 status: 'offline_ready',
                 progress: 100,
                 loadedBytes: totalBytes,
                 totalBytes,
+                bytesPerSec: 0,
+                etaSeconds: null,
                 modelLoadedInWorker: true,
                 lastError: null,
               });
-            } else if (phase === 'initializing') {
+            } else if (phase === 'initializing' || phase === 'verifying') {
               this.updateSnapshot({
                 status: 'initializing',
-                progress: 100,
+                progress: phase === 'verifying' ? 99 : 100,
                 loadedBytes: totalBytes,
                 totalBytes,
+                bytesPerSec: 0,
+                etaSeconds: null,
                 lastError: null,
               });
             } else {
@@ -115,6 +122,8 @@ export class BrowserWasmMedAsrTransport implements MedAsrTransport {
                 progress: percent,
                 loadedBytes,
                 totalBytes,
+                bytesPerSec: bytesPerSec ?? 0,
+                etaSeconds: etaSeconds ?? null,
                 lastError: null,
               });
             }
@@ -127,6 +136,8 @@ export class BrowserWasmMedAsrTransport implements MedAsrTransport {
               progress: 100,
               loadedBytes: MEDASR_TOTAL_BYTES,
               totalBytes: MEDASR_TOTAL_BYTES,
+              bytesPerSec: 0,
+              etaSeconds: null,
               modelLoadedInWorker: true,
               lastError: null,
             });
@@ -143,6 +154,8 @@ export class BrowserWasmMedAsrTransport implements MedAsrTransport {
               progress: 100,
               loadedBytes: MEDASR_TOTAL_BYTES,
               totalBytes: MEDASR_TOTAL_BYTES,
+              bytesPerSec: 0,
+              etaSeconds: null,
               modelLoadedInWorker: true,
               lastError: null,
             });
@@ -168,6 +181,8 @@ export class BrowserWasmMedAsrTransport implements MedAsrTransport {
               this.updateSnapshot({
                 status: cached ? 'offline_ready' : 'error',
                 progress: cached ? 100 : this.snapshot.progress,
+                bytesPerSec: 0,
+                etaSeconds: null,
                 modelLoadedInWorker: false,
                 lastError: err.message,
               });
@@ -191,6 +206,8 @@ export class BrowserWasmMedAsrTransport implements MedAsrTransport {
         this.workerInstance = null;
         this.updateSnapshot({
           status: 'error',
+          bytesPerSec: 0,
+          etaSeconds: null,
           modelLoadedInWorker: false,
           lastError: err.message,
         });
@@ -229,6 +246,8 @@ export class BrowserWasmMedAsrTransport implements MedAsrTransport {
               progress: cached ? 100 : 0,
               loadedBytes: cached ? MEDASR_TOTAL_BYTES : 0,
               totalBytes: MEDASR_TOTAL_BYTES,
+              bytesPerSec: 0,
+              etaSeconds: null,
               lastError: null,
             });
           }
@@ -264,6 +283,8 @@ export class BrowserWasmMedAsrTransport implements MedAsrTransport {
         status: 'needs_download',
         progress: 0,
         loadedBytes: 0,
+        bytesPerSec: 0,
+        etaSeconds: null,
         modelLoadedInWorker: false,
         lastError: offlineMsg,
       });
@@ -275,6 +296,8 @@ export class BrowserWasmMedAsrTransport implements MedAsrTransport {
       progress: cached ? 100 : 0,
       loadedBytes: cached ? MEDASR_TOTAL_BYTES : 0,
       totalBytes: MEDASR_TOTAL_BYTES,
+      bytesPerSec: 0,
+      etaSeconds: null,
       lastError: null,
     });
 

@@ -82,6 +82,8 @@ export function getMedAsrSnapshot(): MedAsrReadinessSnapshot {
     progress: 0,
     loadedBytes: 0,
     totalBytes: 0,
+    bytesPerSec: 0,
+    etaSeconds: null,
     modelLoadedInWorker: false,
     lastError: null,
   };
@@ -108,6 +110,8 @@ export async function inspectMedAsrReadiness(): Promise<MedAsrReadinessSnapshot>
     progress: ok ? 100 : 0,
     loadedBytes: 0,
     totalBytes: 0,
+    bytesPerSec: 0,
+    etaSeconds: null,
     modelLoadedInWorker: ok,
     lastError: null,
   };
