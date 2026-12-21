@@ -1,26 +1,40 @@
+import {
+  MEDASR_SAMPLE_RATE,
+  encodeMono16kWav,
+  prepareMono16kAudio,
+} from './audioPipeline';
+import { MEDASR_MODEL_ID } from './medasrAssets';
 import { getMedAsrTransport } from './medasrTransport';
+import {
+  startDenoisedMicCapture,
+  type DenoiserCaptureSession,
+} from './noiseSuppression';
+import type {
+  MedAsrReadinessSnapshot,
+  MedAsrTranscriptionResult,
+} from './medasrTypes';
 
-export interface MedAsrTranscriptionResult {
-  text: string;
-  latencyMs: number;
-  durationSec: number;
-  model: string;
-}
+export { encodeMono16kWav, MEDASR_SAMPLE_RATE };
+export type { MedAsrReadinessSnapshot, MedAsrTranscriptionResult };
 
-export const MEDASR_SAMPLE_RATE = 16000;
-const MIN_DURATION_SEC = 0.3;
-const MIN_PEAK_AMPLITUDE = 0.005;
+// Allow DeepFilterNet3's ~71 ms buffered processing delay to flush into MediaRecorder on stop.
+const DENOISER_TAIL_FLUSH_MS = 90;
 
-let activeStream: MediaStream | null = null;
+let activeRawStream: MediaStream | null = null;
+let activeCaptureSession: DenoiserCaptureSession | null = null;
 let activeRecorder: MediaRecorder | null = null;
 let recordedChunks: BlobPart[] = [];
 let recorderMimeType = '';
+let captureGeneration = 0;
 
 function getBestAudioMimeType(): string | undefined {
-  if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
+  if (
+    typeof MediaRecorder === 'undefined' ||
+    typeof MediaRecorder.isTypeSupported !== 'function'
+  ) {
     return undefined;
   }
-  const candidates = ['audio/webm;codecs=opus', 'audio/webm'];
+  const candidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'];
   for (const mime of candidates) {
     if (MediaRecorder.isTypeSupported(mime)) {
       return mime;
@@ -35,76 +49,75 @@ function stopStreamTracks(stream: MediaStream | null) {
     try {
       track.stop();
     } catch {
-      // ignore track stop errors
+      // Ignore track stop errors
     }
   });
 }
 
-function getAudioContextConstructor(): typeof AudioContext {
-  const win = window as unknown as {
-    AudioContext?: typeof AudioContext;
-    webkitAudioContext?: typeof AudioContext;
-  };
-  const Ctx = win.AudioContext || win.webkitAudioContext;
-  if (!Ctx) {
-    throw new Error('Audio processing is unavailable on this device — type your note instead.');
-  }
-  return Ctx;
-}
+function createStartedRecorder(stream: MediaStream): MediaRecorder {
+  recordedChunks = [];
+  const preferredMime = getBestAudioMimeType();
+  const recorder = preferredMime
+    ? new MediaRecorder(stream, { mimeType: preferredMime })
+    : new MediaRecorder(stream);
 
-function computePeakAmplitude(samples: Float32Array): number {
-  let peak = 0;
-  for (let i = 0; i < samples.length; i++) {
-    const abs = Math.abs(samples[i]);
-    if (abs > peak) peak = abs;
-  }
-  return peak;
-}
-
-/**
- * Encodes mono Float32 PCM samples into standard 16-bit PCM RIFF WAVE bytes
- * at MedASR's required 16,000 Hz mono format.
- */
-export function encodeMono16kWav(
-  samples: Float32Array,
-  sampleRate: number = MEDASR_SAMPLE_RATE
-): Blob {
-  const numChannels = 1;
-  const bitsPerSample = 16;
-  const bytesPerSample = bitsPerSample / 8;
-  const dataByteLength = samples.length * numChannels * bytesPerSample;
-  const buffer = new ArrayBuffer(44 + dataByteLength);
-  const view = new DataView(buffer);
-
-  const writeAscii = (offset: number, text: string) => {
-    for (let i = 0; i < text.length; i++) {
-      view.setUint8(offset + i, text.charCodeAt(i));
+  recorderMimeType = recorder.mimeType || preferredMime || 'audio/webm';
+  recorder.ondataavailable = (event: BlobEvent) => {
+    if (event.data && event.data.size > 0) {
+      recordedChunks.push(event.data);
     }
   };
 
-  writeAscii(0, 'RIFF');
-  view.setUint32(4, 36 + dataByteLength, true);
-  writeAscii(8, 'WAVE');
-  writeAscii(12, 'fmt ');
-  view.setUint32(16, 16, true); // PCM subchunk size
-  view.setUint16(20, 1, true); // Linear PCM format
-  view.setUint16(22, numChannels, true);
-  view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * numChannels * bytesPerSample, true);
-  view.setUint16(32, numChannels * bytesPerSample, true);
-  view.setUint16(34, bitsPerSample, true);
-  writeAscii(36, 'data');
-  view.setUint32(40, dataByteLength, true);
+  recorder.start(250);
+  return recorder;
+}
 
-  let offset = 44;
-  for (let i = 0; i < samples.length; i++) {
-    const clamped = Math.max(-1, Math.min(1, samples[i]));
-    const int16 = clamped < 0 ? Math.round(clamped * 0x8000) : Math.round(clamped * 0x7fff);
-    view.setInt16(offset, int16, true);
-    offset += 2;
+export function getMedAsrSnapshot(): MedAsrReadinessSnapshot {
+  const transport = getMedAsrTransport();
+  if (transport.getSnapshot) {
+    return transport.getSnapshot();
   }
+  return {
+    status: 'needs_download',
+    progress: 0,
+    loadedBytes: 0,
+    totalBytes: 0,
+    modelLoadedInWorker: false,
+    lastError: null,
+  };
+}
 
-  return new Blob([buffer], { type: 'audio/wav' });
+export function subscribeMedAsrState(
+  listener: (snapshot: MedAsrReadinessSnapshot) => void
+): () => void {
+  const transport = getMedAsrTransport();
+  if (transport.subscribe) {
+    return transport.subscribe(listener);
+  }
+  return () => {};
+}
+
+export async function inspectMedAsrReadiness(): Promise<MedAsrReadinessSnapshot> {
+  const transport = getMedAsrTransport();
+  if (transport.inspectReadiness) {
+    return transport.inspectReadiness();
+  }
+  const ok = await transport.checkHealth();
+  return {
+    status: ok ? 'offline_ready' : 'needs_download',
+    progress: ok ? 100 : 0,
+    loadedBytes: 0,
+    totalBytes: 0,
+    modelLoadedInWorker: ok,
+    lastError: null,
+  };
+}
+
+export async function prepareMedAsr(): Promise<void> {
+  const transport = getMedAsrTransport();
+  if (transport.prepare) {
+    await transport.prepare();
+  }
 }
 
 export async function checkMedAsrReady(): Promise<boolean> {
@@ -112,8 +125,8 @@ export async function checkMedAsrReady(): Promise<boolean> {
 }
 
 /**
- * Starts a single clean getUserMedia microphone recording stream.
- * Never connects the microphone stream to audioContext.destination (zero speaker feedback).
+ * Starts a clean mono microphone capture kept completely on-device, inserting
+ * DeepFilterNet3 noise suppression when available and falling back to raw audio.
  */
 export async function startRecording(): Promise<void> {
   if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
@@ -121,12 +134,15 @@ export async function startRecording(): Promise<void> {
   }
 
   if (typeof MediaRecorder === 'undefined') {
-    throw new Error('Voice recording is not supported on this device — type your note instead.');
+    throw new Error(
+      'Voice recording is not supported on this device — type your note instead.'
+    );
   }
 
   cancelRecording();
+  const generation = captureGeneration;
 
-  const stream = await navigator.mediaDevices.getUserMedia({
+  const rawStream = await navigator.mediaDevices.getUserMedia({
     audio: {
       channelCount: 1,
       echoCancellation: true,
@@ -135,123 +151,206 @@ export async function startRecording(): Promise<void> {
     },
   });
 
-  const mimeType = getBestAudioMimeType();
-  const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+  if (generation !== captureGeneration) {
+    stopStreamTracks(rawStream);
+    throw new Error('Recording cancelled.');
+  }
 
-  recordedChunks = [];
-  recorderMimeType = mimeType || recorder.mimeType || 'audio/webm';
-  activeStream = stream;
-  activeRecorder = recorder;
+  activeRawStream = rawStream;
 
-  recorder.ondataavailable = (event: BlobEvent) => {
-    if (event.data && event.data.size > 0) {
-      recordedChunks.push(event.data);
+  let captureSession = await startDenoisedMicCapture(rawStream, {
+    isCancelled: () => generation !== captureGeneration,
+  });
+
+  if (generation !== captureGeneration) {
+    await captureSession.dispose();
+    stopStreamTracks(rawStream);
+    if (activeRawStream === rawStream) {
+      activeRawStream = null;
     }
-  };
+    throw new Error('Recording cancelled.');
+  }
 
-  recorder.start(200);
-}
+  activeCaptureSession = captureSession;
 
-/**
- * Cancels an active recording without transcribing and releases the mic immediately.
- */
-export function cancelRecording(): void {
-  if (activeRecorder && activeRecorder.state !== 'inactive') {
-    try {
-      activeRecorder.stop();
-    } catch {
-      // ignore
+  try {
+    activeRecorder = createStartedRecorder(captureSession.stream);
+  } catch (err) {
+    if (captureSession.denoiserApplied) {
+      console.warn(
+        '[F2R Denoiser] MediaRecorder rejected denoised stream; falling back to raw mic:',
+        err
+      );
+      await captureSession.dispose();
+      captureSession = {
+        stream: rawStream,
+        denoiserApplied: false,
+        fallbackReason: err instanceof Error ? err.message : String(err),
+        wasOverloaded: () => false,
+        dispose: async () => undefined,
+      };
+      activeCaptureSession = captureSession;
+
+      try {
+        activeRecorder = createStartedRecorder(rawStream);
+      } catch (rawErr) {
+        stopStreamTracks(rawStream);
+        activeRawStream = null;
+        activeCaptureSession = null;
+        activeRecorder = null;
+        recordedChunks = [];
+        recorderMimeType = '';
+        throw rawErr;
+      }
+    } else {
+      stopStreamTracks(rawStream);
+      activeRawStream = null;
+      activeCaptureSession = null;
+      activeRecorder = null;
+      recordedChunks = [];
+      recorderMimeType = '';
+      throw err;
     }
   }
-  stopStreamTracks(activeStream);
-  activeRecorder = null;
-  activeStream = null;
+}
+
+export function cancelRecording(): void {
+  captureGeneration += 1;
+
+  if (activeRecorder) {
+    activeRecorder.ondataavailable = null;
+    activeRecorder.onstop = null;
+    activeRecorder.onerror = null;
+    if (activeRecorder.state !== 'inactive') {
+      try {
+        activeRecorder.stop();
+      } catch {
+        // Ignore stop error during cleanup
+      }
+    }
+    activeRecorder = null;
+  }
+
+  const session = activeCaptureSession;
+  activeCaptureSession = null;
+  if (session) {
+    void session.dispose();
+  }
+
+  stopStreamTracks(activeRawStream);
+  activeRawStream = null;
   recordedChunks = [];
+  recorderMimeType = '';
 }
 
 /**
- * Stops recording, releases the mic indicator immediately, resamples audio to
- * MedASR's 16 kHz mono PCM16 WAV format, checks for silence, and sends locally
- * through the configured MedASR transport.
+ * Stops microphone capture, releases Web Audio/worklet/stream resources,
+ * resamples to mono 16 kHz PCM, and transcribes on-device via MedASR.
  */
 export async function stopAndTranscribe(): Promise<MedAsrTranscriptionResult> {
   const recorder = activeRecorder;
-  const stream = activeStream;
+  const rawStream = activeRawStream;
+  const captureSession = activeCaptureSession;
+  const generation = captureGeneration;
 
   if (!recorder) {
-    throw new Error('No active recording to transcribe.');
+    throw new Error('No active microphone recording.');
   }
 
-  const audioBlob = await new Promise<Blob>((resolve, reject) => {
-    const handleStop = () => {
-      stopStreamTracks(stream);
-      const blob = new Blob(recordedChunks, { type: recorderMimeType || 'audio/webm' });
-      activeRecorder = null;
-      activeStream = null;
-      recordedChunks = [];
-      resolve(blob);
-    };
-
-    const handleError = () => {
-      stopStreamTracks(stream);
-      activeRecorder = null;
-      activeStream = null;
-      recordedChunks = [];
-      reject(new Error('Failed to capture audio from microphone.'));
-    };
-
-    recorder.addEventListener('stop', handleStop, { once: true });
-    recorder.addEventListener('error', handleError, { once: true });
-
-    if (recorder.state === 'inactive') {
-      handleStop();
-    } else {
-      recorder.stop();
-      stopStreamTracks(stream);
+  if (captureSession?.denoiserApplied && recorder.state !== 'inactive') {
+    await new Promise((resolve) => setTimeout(resolve, DENOISER_TAIL_FLUSH_MS));
+    if (generation !== captureGeneration) {
+      throw new Error('Recording cancelled.');
     }
+  }
+
+  let recordedBlob: Blob;
+  try {
+    recordedBlob = await new Promise<Blob>((resolve, reject) => {
+      const finalize = () => {
+        const chunks = recordedChunks;
+        const mime = recorderMimeType || 'audio/webm';
+        activeRecorder = null;
+        activeRawStream = null;
+        activeCaptureSession = null;
+        recordedChunks = [];
+        recorderMimeType = '';
+
+        if (chunks.length === 0) {
+          reject(new Error('No audio detected — check microphone input'));
+          return;
+        }
+
+        resolve(new Blob(chunks, { type: mime }));
+      };
+
+      recorder.onstop = finalize;
+      recorder.onerror = () => {
+        activeRecorder = null;
+        activeRawStream = null;
+        activeCaptureSession = null;
+        recordedChunks = [];
+        recorderMimeType = '';
+        reject(new Error('Recording failed — type your note instead.'));
+      };
+
+      if (recorder.state === 'inactive') {
+        finalize();
+      } else {
+        recorder.stop();
+      }
+    });
+  } finally {
+    await captureSession?.dispose().catch(() => undefined);
+    stopStreamTracks(rawStream);
+    if (activeCaptureSession === captureSession) {
+      activeCaptureSession = null;
+    }
+    if (activeRawStream === rawStream) {
+      activeRawStream = null;
+    }
+  }
+
+  console.info('[F2R Audio Capture]', {
+    denoiser: captureSession?.denoiserApplied ? 'deepfilternet3' : 'raw-fallback',
+    fallbackReason: captureSession?.fallbackReason ?? null,
+    overloaded: captureSession?.wasOverloaded() ?? false,
   });
 
-  if (audioBlob.size === 0) {
-    throw new Error('No audio detected — check microphone input');
+  const prepared = await prepareMono16kAudio(recordedBlob);
+  if (prepared.isSilent) {
+    return {
+      text: '',
+      latencyMs: 0,
+      durationSec: prepared.durationSec,
+      model: MEDASR_MODEL_ID,
+    };
   }
 
-  const arrayBuffer = await audioBlob.arrayBuffer();
-  const AudioCtx = getAudioContextConstructor();
-  const audioCtx = new AudioCtx();
-
-  let decoded: AudioBuffer;
-  try {
-    decoded = await audioCtx.decodeAudioData(arrayBuffer);
-  } finally {
-    await audioCtx.close().catch(() => undefined);
+  const transport = getMedAsrTransport();
+  if (transport.transcribeSamples) {
+    const response = await transport.transcribeSamples(
+      prepared.samples,
+      prepared.sampleRate
+    );
+    return {
+      text: response.text,
+      latencyMs: response.latencyMs,
+      durationSec: response.durationSec ?? prepared.durationSec,
+      model: response.model,
+    };
   }
 
-  const durationSec = Number(decoded.duration.toFixed(2));
-  if (decoded.duration < MIN_DURATION_SEC) {
-    throw new Error('No audio detected — check microphone input');
+  if (transport.transcribeWav) {
+    const wavBlob = encodeMono16kWav(prepared.samples, prepared.sampleRate);
+    const response = await transport.transcribeWav(wavBlob);
+    return {
+      text: response.text,
+      latencyMs: response.latencyMs,
+      durationSec: response.durationSec ?? prepared.durationSec,
+      model: response.model,
+    };
   }
 
-  const targetLength = Math.max(1, Math.ceil(decoded.duration * MEDASR_SAMPLE_RATE));
-  const offlineCtx = new OfflineAudioContext(1, targetLength, MEDASR_SAMPLE_RATE);
-  const bufferSource = offlineCtx.createBufferSource();
-  bufferSource.buffer = decoded;
-  bufferSource.connect(offlineCtx.destination);
-  bufferSource.start(0);
-
-  const rendered = await offlineCtx.startRendering();
-  const pcmMono = new Float32Array(rendered.getChannelData(0));
-
-  if (computePeakAmplitude(pcmMono) < MIN_PEAK_AMPLITUDE) {
-    throw new Error('No audio detected — check microphone input');
-  }
-
-  const wavBlob = encodeMono16kWav(pcmMono, MEDASR_SAMPLE_RATE);
-  const response = await getMedAsrTransport().transcribeWav(wavBlob);
-
-  return {
-    text: response.text,
-    latencyMs: response.latencyMs,
-    durationSec,
-    model: response.model,
-  };
+  throw new Error('No on-device MedASR transcription transport is configured.');
 }
