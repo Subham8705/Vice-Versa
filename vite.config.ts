@@ -99,11 +99,11 @@ function f2rHandoverApiMiddleware(): Plugin {
           JSON.stringify(
             item
               ? {
-                  encounterId: encId,
-                  acknowledged: Boolean(item.acknowledgedAt),
-                  acknowledgedAt: item.acknowledgedAt,
-                  acknowledgedBy: item.acknowledgedBy,
-                }
+                encounterId: encId,
+                acknowledged: Boolean(item.acknowledgedAt),
+                acknowledgedAt: item.acknowledgedAt,
+                acknowledgedBy: item.acknowledgedBy,
+              }
               : { error: 'Encounter not found' }
           )
         );
@@ -209,11 +209,8 @@ function f2rHandoverApiMiddleware(): Plugin {
 export default defineConfig({
   plugins: [
     react(),
-<<<<<<< HEAD
     noiseSuppressionAudioWorkletVitePlugin(),
-=======
     f2rHandoverApiMiddleware(),
->>>>>>> origin/main
     excludeOversizedOrtWasm(),
     VitePWA({
       registerType: 'autoUpdate',
