@@ -103,7 +103,8 @@ export const PatientClinicalInfoTab: React.FC<PatientClinicalInfoTabProps> = ({
   onHandoverSubmitted,
   onProfileUpdated,
 }) => {
-  const patientId = activePatient?.id || 'PAT-001';
+  const patientId = activePatient?.id ?? '';
+  const encounterId = activePatient?.encounterId;
 
   const [profile, setProfile] = useState<PatientClinicalProfile | null>(null);
   const [saveIndicator, setSaveIndicator] = useState<'idle' | 'saving' | 'saved'>('idle');
@@ -132,7 +133,12 @@ export const PatientClinicalInfoTab: React.FC<PatientClinicalInfoTabProps> = ({
   const [vitalTime, setVitalTime] = useState(() => toDateTimeLocalValue(new Date().toISOString()));
 
   const loadProfile = useCallback(async () => {
-    const loaded = await getPatientClinicalProfile(patientId);
+    if (!patientId) {
+      setProfile(null);
+      setSubmittedBanner(null);
+      return;
+    }
+    const loaded = await getPatientClinicalProfile(patientId, encounterId);
     setProfile(loaded);
     const existingHandover = await getLatestHandoverForPatient(patientId);
     if (existingHandover && existingHandover.status === 'SUBMITTED') {
@@ -140,7 +146,7 @@ export const PatientClinicalInfoTab: React.FC<PatientClinicalInfoTabProps> = ({
     } else {
       setSubmittedBanner(null);
     }
-  }, [patientId]);
+  }, [patientId, encounterId]);
 
   useEffect(() => {
     void loadProfile();

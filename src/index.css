@@ -196,3 +196,156 @@ body.ed-dark-mode ::-webkit-scrollbar-thumb:hover {
   -ms-overflow-style: none;
   scrollbar-width: none;
 }
+
+/* ==========================================================================
+   Emergency Department Clinical Handover Print Stylesheet (Full-Width A4)
+   ========================================================================== */
+@page {
+  size: A4 portrait;
+  margin: 12mm;
+}
+
+@media print {
+  * {
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+    box-shadow: none !important;
+  }
+
+  .no-print,
+  .print\:hidden {
+    display: none !important;
+  }
+
+  html,
+  body,
+  body.ed-dark-mode,
+  #root {
+    background: #ffffff !important;
+    background-image: none !important;
+    color: #0f172a !important;
+    color-scheme: light !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    width: 100% !important;
+    max-width: none !important;
+    height: auto !important;
+    min-height: 0 !important;
+    display: block !important;
+    font-size: 10pt !important;
+    line-height: 1.4 !important;
+  }
+
+  /* Prevent parent flex/max-width/modal containers from compressing print width */
+  main,
+  section,
+  .telemetry-grid,
+  .clinical-canvas,
+  .ed-panel,
+  [class*="max-w-"] {
+    background: #ffffff !important;
+    background-image: none !important;
+    color: #0f172a !important;
+    border: none !important;
+    box-shadow: none !important;
+    width: 100% !important;
+    max-width: none !important;
+    min-height: 0 !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    display: block !important;
+    position: static !important;
+    overflow: visible !important;
+  }
+
+  /* Official Hospital Handover Form Print Container */
+  .handover-official-form,
+  #ed-scanned-patient-record.ed-print-document {
+    background: #ffffff !important;
+    color: #0f172a !important;
+    border: 1px solid #cbd5e1 !important;
+    border-radius: 4px !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    width: 100% !important;
+    max-width: none !important;
+    display: block !important;
+    overflow: visible !important;
+    font-size: 10pt !important;
+    line-height: 1.4 !important;
+  }
+
+  .handover-official-form > .bg-slate-900 {
+    background-color: #0f172a !important;
+    color: #ffffff !important;
+    padding: 10px 14px !important;
+    display: flex !important;
+  }
+
+  .handover-official-form > .bg-slate-900 * {
+    color: #ffffff !important;
+  }
+
+  .handover-official-form > .bg-slate-900 .text-cyan-300 {
+    color: #67e8f9 !important;
+  }
+
+  .handover-official-form > .bg-slate-900 .text-slate-300 {
+    color: #cbd5e1 !important;
+  }
+
+  .handover-official-form .handover-form-section {
+    border: 1px solid #cbd5e1 !important;
+    margin-bottom: 10px !important;
+    background: #ffffff !important;
+    width: 100% !important;
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  .handover-official-form .bg-slate-100 {
+    background-color: #f1f5f9 !important;
+    color: #0f172a !important;
+  }
+
+  .handover-official-form .bg-slate-50,
+  .handover-official-form .bg-slate-50\/70,
+  .handover-official-form .bg-slate-50\/60 {
+    background-color: #f8fafc !important;
+  }
+
+  .handover-official-form table,
+  #ed-scanned-patient-record table {
+    width: 100% !important;
+    table-layout: fixed !important;
+    border-collapse: collapse !important;
+    font-size: 9.5pt !important;
+  }
+
+  .handover-official-form .overflow-x-auto,
+  #ed-scanned-patient-record .overflow-x-auto {
+    overflow: visible !important;
+  }
+
+  .handover-official-form th,
+  .handover-official-form td,
+  #ed-scanned-patient-record th,
+  #ed-scanned-patient-record td {
+    padding: 5px 8px !important;
+    border-color: #cbd5e1 !important;
+    color: #0f172a !important;
+    word-break: break-word !important;
+  }
+
+  .handover-official-form th {
+    color: #334155 !important;
+  }
+
+  /* Pagination control: avoid awkward mid-section or mid-row splits across pages */
+  .print-avoid-break,
+  .handover-official-form tr,
+  #ed-scanned-patient-record tr {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+}

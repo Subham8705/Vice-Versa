@@ -13,7 +13,9 @@ import {
   Globe,
   Lock,
   KeyRound,
+  FileText,
 } from 'lucide-react';
+import { HandoverDocumentView } from './HandoverDocumentView';
 import type {
   QRTokenStatus,
   UnifiedClinicalHandoverRecord,
@@ -59,6 +61,7 @@ export const PatientQRModal: React.FC<PatientQRModalProps> = ({
   const [copiedRef, setCopiedRef] = useState(false);
   const [copiedKey, setCopiedKey] = useState(false);
   const [keyFingerprint, setKeyFingerprint] = useState<string>('');
+  const [showDocPreview, setShowDocPreview] = useState(false);
 
   const cleanOrigin = (customOrigin.trim() || 'https://localhost').replace(/\/+$/, '');
   const encryptedWebUrl = `${cleanOrigin}/#/handover/${qrResult.qrEncryptedPayload}`;
@@ -535,6 +538,15 @@ export const PatientQRModal: React.FC<PatientQRModalProps> = ({
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
+                onClick={() => setShowDocPreview((prev) => !prev)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] border border-white/[0.12] text-xs font-semibold text-slate-100 min-h-[40px]"
+              >
+                <FileText className="w-3.5 h-3.5 text-cyan-300" />
+                <span>{showDocPreview ? 'Hide Form' : 'Handover Form'}</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={handleCopyPayload}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-teal-500/20 hover:bg-teal-500/30 border border-teal-400/40 text-xs font-semibold text-teal-200 min-h-[40px]"
               >
@@ -551,6 +563,16 @@ export const PatientQRModal: React.FC<PatientQRModalProps> = ({
               </button>
             </div>
           </div>
+
+          {showDocPreview && (
+            <div className="pt-2">
+              <HandoverDocumentView
+                handover={handover}
+                tokenId={qrResult.tokenRecord.tokenId}
+                hospitalName={qrResult.tokenRecord.hospitalName}
+              />
+            </div>
+          )}
         </div>
       </div>
     </div>

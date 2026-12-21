@@ -86,9 +86,19 @@ export type SyncStatus = 'PENDING' | 'SYNCED';
 
 export type DataProvenanceSource = 'ai-extracted' | 'manual' | 'human-verified';
 
+export interface ParamedicShift {
+  shiftId: string;
+  paramedicId: string;
+  unitId: string;
+  status: 'active' | 'closed';
+  startedAt: string;
+  endedAt?: string;
+}
+
 export interface PatientEncounter {
   id: string;
   encounterId: string;
+  shiftId?: string;
   label: string;
   unitInfo: string;
   destination: string;
@@ -161,6 +171,7 @@ export interface ParamedicHandoverDetails {
 export interface PatientClinicalProfile {
   patientId: string;
   encounterId: string;
+  shiftId?: string;
   identification: PatientIdentification;
   emergency: EmergencyDetails;
   vitals: VitalSignObservation[];
@@ -191,6 +202,7 @@ export interface UnifiedClinicalHandoverRecord {
   patientId: string;
   encounterId: string;
   incidentId: string;
+  shiftId?: string;
   hlcTimestamp: string;
   createdAt: string;
   updatedAt: string;
@@ -228,11 +240,27 @@ export interface AuthenticatedClinician {
 
 export type QRTokenStatus = 'ACTIVE' | 'REVOKED' | 'EXPIRED';
 
+export interface HospitalAcceptedRecord {
+  handoverId: string;
+  patientId: string;
+  encounterId: string;
+  incidentId: string;
+  patientName: string;
+  chiefComplaint: string;
+  unitId: string;
+  acceptedAt: string;
+  acceptedBy: string;
+  hlcTimestamp: string;
+  handover: UnifiedClinicalHandoverRecord;
+}
+
 export interface QRTokenRecord {
   tokenHash: string;
   tokenId: string;
   handoverId: string;
   patientId: string;
+  encounterId?: string;
+  shiftId?: string;
   incidentId: string;
   hospitalName: string;
   qrPayloadUrl: string;
@@ -281,6 +309,7 @@ export interface ConfirmedRecord {
   hlcTimestamp?: string;
   patientId?: string;
   encounterId?: string;
+  shiftId?: string;
   patientLabel?: string;
   unitInfo?: string;
   intervention?: string;

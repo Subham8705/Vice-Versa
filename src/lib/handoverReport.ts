@@ -1,6 +1,10 @@
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
-import type { ConfirmedRecord, PatientEncounter } from './types';
+import type {
+  ConfirmedRecord,
+  PatientEncounter,
+  UnifiedClinicalHandoverRecord,
+} from './types';
 import { formatInterventionDisplay, formatTimeHHMMSS } from './fhir';
 import { sortRecordsByHLC } from './hlc';
 
@@ -442,4 +446,302 @@ export function exportImistAmboPdf(
   const safePatient = data.patientId.replace(/[^a-zA-Z0-9_-]/g, '');
   const datePart = new Date().toISOString().slice(0, 10);
   doc.save(`F2R-IMIST-AMBO-Handover-${safePatient}-${datePart}.pdf`);
+}
+
+function formatDocDateTime(iso?: string | null): string {
+  if (!iso || !iso.trim()) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso.trim();
+  return d.toLocaleString([], {
+    year: 'numeric',
+    month: 'short',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+/**
+ * Creates a clean official hospital-style A4 PDF document for a QR handover record,
+ * containing strictly the fields present in the record (no fabricated values).
+ */
+export function createHandoverFormPdfDocument(
+  handover: UnifiedClinicalHandoverRecord,
+  tokenId?: string
+): jsPDF {
+  const doc = new jsPDF({
+    orientation: 'portrait',
+    unit: 'mm',
+    format: 'a4',
+  });
+
+  const p = handover.clinicalProfile;
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const pageHeight = doc.internal.pageSize.getHeight();
+  const marginX = 12;
+  const contentWidth = pageWidth - marginX * 2;
+  let y = 12;
+
+  // Header
+  doc.setFillColor(15, 23, 42);
+  doc.rect(marginX, y, contentWidth, 16, 'F');
+  doc.setTextColor(255, 255, 255);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(13);
+  doc.text('F2R · EMERGENCY PATIENT HANDOVER RECORD', marginX + 4, y + 6.8);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.8);
+  const subParts = [
+    `Patient ID: ${handover.patientId}`,
+    `Encounter: ${handover.encounterId}`,
+    tokenId ? `QR Token: ${tokenId}` : '',
+  ].filter(Boolean);
+  doc.text(subParts.join('  |  '), marginX + 4, y + 12.6);
+  y += 20;
+
+  const renderSection = (title: string, rows: Array<[string, string]>) => {
+    const filtered = rows.filter(([, val]) => val && val.trim().length > 0);
+    if (filtered.length === 0) return;
+
+    if (y > pageHeight - 30) {
+      doc.addPage();
+      y = 12;
+    }
+
+    // Pair fields into 4-column rows across the full A4 printable width (186mm)
+    const labelW = 34;
+    const valueW = (contentWidth - labelW * 2) / 2;
+    const pairedBody: Array<Array<{ content: string; colSpan?: number; styles?: Record<string, unknown> }>> = [];
+    for (let i = 0; i < filtered.length; i += 2) {
+      const [l1, v1] = filtered[i];
+      const pair2 = filtered[i + 1];
+      if (pair2) {
+        pairedBody.push([
+          { content: l1, styles: { fillColor: [248, 250, 252], fontStyle: 'bold', textColor: [71, 85, 105] } },
+          { content: v1 },
+          { content: pair2[0], styles: { fillColor: [248, 250, 252], fontStyle: 'bold', textColor: [71, 85, 105] } },
+          { content: pair2[1] },
+        ]);
+      } else {
+        pairedBody.push([
+          { content: l1, styles: { fillColor: [248, 250, 252], fontStyle: 'bold', textColor: [71, 85, 105] } },
+          { content: v1, colSpan: 3 },
+        ]);
+      }
+    }
+
+    autoTable(doc, {
+      startY: y,
+      tableWidth: contentWidth,
+      head: [[{ content: title, colSpan: 4, styles: { fillColor: [241, 245, 249], textColor: [15, 23, 42], fontStyle: 'bold', fontSize: 9.5 } }]],
+      body: pairedBody,
+      theme: 'grid',
+      margin: { left: marginX, right: marginX },
+      rowPageBreak: 'avoid',
+      showHead: 'everyPage',
+      styles: {
+        fontSize: 9.2,
+        cellPadding: 2.6,
+        textColor: [30, 41, 59],
+        lineColor: [203, 213, 225],
+        lineWidth: 0.25,
+        overflow: 'linebreak',
+      },
+      columnStyles: {
+        0: { cellWidth: labelW },
+        1: { cellWidth: valueW },
+        2: { cellWidth: labelW },
+        3: { cellWidth: valueW },
+      },
+    });
+    const finalY = (doc as jsPDF & { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY;
+    y = (finalY ?? y + 24) + 4.5;
+  };
+
+  // A. PATIENT AND ENCOUNTER INFORMATION
+  const agePart =
+    p.identification.age !== null
+      ? `${p.identification.age} ${p.identification.ageUnit}`
+      : '';
+  const sexPart =
+    p.identification.gender && p.identification.gender !== 'Unknown'
+      ? p.identification.gender
+      : '';
+  const ageSex = [agePart, sexPart].filter(Boolean).join(' / ');
+
+  renderSection('A. PATIENT AND ENCOUNTER INFORMATION', [
+    ['Patient ID', handover.patientId],
+    ['Encounter ID', handover.encounterId],
+    ['Patient Name', p.identification.fullName || ''],
+    ['Age / Sex', ageSex],
+    ['Date of Birth', p.identification.dateOfBirth || ''],
+    ['Date & Time', formatDocDateTime(p.paramedicDetails.handoverTime || handover.submittedAt || handover.createdAt)],
+    ['Referring Paramedic', p.paramedicDetails.paramedicId || ''],
+    ['Ambulance / Unit ID', p.paramedicDetails.ambulanceId || ''],
+  ]);
+
+  // B. INCIDENT DETAILS
+  const clinicalObs = [
+    p.clinicalAssessment.injuryObservations,
+    p.clinicalAssessment.symptoms,
+    p.clinicalAssessment.paramedicAssessmentNotes,
+  ]
+    .map((s) => (s || '').trim())
+    .filter(Boolean)
+    .join('; ');
+
+  renderSection('B. INCIDENT DETAILS', [
+    ['Incident ID', handover.incidentId || p.emergency.incidentId || ''],
+    ['Chief Complaint', p.emergency.chiefComplaint || ''],
+    ['Injury / Illness Details', p.emergency.mechanismOfInjury || ''],
+    ['Presenting Condition', p.emergency.emergencyType || ''],
+    ['Incident Date / Time', formatDocDateTime(p.emergency.incidentDateTime)],
+    ['Clinical Observations', clinicalObs],
+  ]);
+
+  // C. VITAL SIGNS AND ASSESSMENT
+  const latestVitals = p.vitals[0];
+  const vitalRows: Array<[string, string]> = [];
+  if (latestVitals) {
+    if (latestVitals.bloodPressureSystolic !== null || latestVitals.bloodPressureDiastolic !== null) {
+      vitalRows.push([
+        'Blood Pressure',
+        `${latestVitals.bloodPressureSystolic ?? '--'}/${latestVitals.bloodPressureDiastolic ?? '--'} mmHg`,
+      ]);
+    }
+    if (latestVitals.heartRate !== null) vitalRows.push(['Heart Rate', `${latestVitals.heartRate} bpm`]);
+    if (latestVitals.respiratoryRate !== null) vitalRows.push(['Respiratory Rate', `${latestVitals.respiratoryRate} /min`]);
+    if (latestVitals.spo2 !== null) vitalRows.push(['SpO2', `${latestVitals.spo2}%`]);
+    if (latestVitals.temperature !== null) {
+      vitalRows.push(['Temperature', `${latestVitals.temperature}°${latestVitals.temperatureUnit}`]);
+    }
+    if (latestVitals.gcs !== null) vitalRows.push(['GCS', `${latestVitals.gcs}/15`]);
+  }
+  if (p.clinicalAssessment.consciousnessLevel) {
+    vitalRows.push(['Consciousness / AVPU', p.clinicalAssessment.consciousnessLevel]);
+  }
+  const airwayBreathingCirc = [
+    p.clinicalAssessment.airwayCondition ? `Airway: ${p.clinicalAssessment.airwayCondition}` : '',
+    p.clinicalAssessment.breathingCondition ? `Breathing: ${p.clinicalAssessment.breathingCondition}` : '',
+    p.clinicalAssessment.circulation ? `Circulation: ${p.clinicalAssessment.circulation}` : '',
+  ]
+    .filter(Boolean)
+    .join(' | ');
+  if (airwayBreathingCirc) {
+    vitalRows.push(['Primary Assessment (ABC)', airwayBreathingCirc]);
+  }
+  if (p.medicalHistory.knownAllergies) {
+    vitalRows.push(['Known Allergies', p.medicalHistory.knownAllergies]);
+  }
+  if (p.medicalHistory.existingConditions) {
+    vitalRows.push(['Existing Conditions', p.medicalHistory.existingConditions]);
+  }
+  renderSection('C. VITAL SIGNS AND ASSESSMENT', vitalRows);
+
+  // D. TREATMENT ADMINISTERED
+  const meds = handover.verifiedRecords.filter((r) => !r.isProcedure);
+  const procs = handover.verifiedRecords.filter((r) => r.isProcedure);
+  if (meds.length > 0 || procs.length > 0 || p.paramedicDetails.additionalHandoverNotes) {
+    if (y > pageHeight - 32) {
+      doc.addPage();
+      y = 12;
+    }
+    const txBody: string[][] = [];
+    meds.forEach((m) => {
+      txBody.push([
+        'Medication',
+        m.drug,
+        m.unit !== 'N/A' || m.dose !== 0 ? `${m.dose} ${m.unit !== 'N/A' ? m.unit : ''}`.trim() : 'Recorded',
+        m.route !== 'N/A' ? m.route : '-',
+        formatTimeHHMMSS(m.administeredAt),
+      ]);
+    });
+    procs.forEach((pr) => {
+      txBody.push([
+        'Procedure',
+        pr.procedureName || pr.drug,
+        '-',
+        '-',
+        formatTimeHHMMSS(pr.administeredAt),
+      ]);
+    });
+
+    if (txBody.length > 0) {
+      autoTable(doc, {
+        startY: y,
+        tableWidth: contentWidth,
+        head: [
+          [{ content: 'D. TREATMENT ADMINISTERED', colSpan: 5, styles: { fillColor: [241, 245, 249], textColor: [15, 23, 42], fontStyle: 'bold', fontSize: 9.5 } }],
+          ['Type', 'Medication / Procedure', 'Dose / Strength', 'Route', 'Time'],
+        ],
+        body: txBody,
+        theme: 'grid',
+        margin: { left: marginX, right: marginX },
+        rowPageBreak: 'avoid',
+        showHead: 'everyPage',
+        styles: {
+          fontSize: 9,
+          cellPadding: 2.5,
+          textColor: [30, 41, 59],
+          lineColor: [203, 213, 225],
+          lineWidth: 0.25,
+          overflow: 'linebreak',
+        },
+        columnStyles: {
+          0: { cellWidth: 26, fontStyle: 'bold' },
+          1: { cellWidth: 68 },
+          2: { cellWidth: 38 },
+          3: { cellWidth: 28 },
+          4: { cellWidth: contentWidth - 160 },
+        },
+        headStyles: {
+          fillColor: [248, 250, 252],
+          textColor: [51, 65, 85],
+          fontStyle: 'bold',
+        },
+      });
+      const finalY = (doc as jsPDF & { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY;
+      y = (finalY ?? y + 24) + 4.5;
+    }
+
+    if (p.paramedicDetails.additionalHandoverNotes) {
+      renderSection('D. TREATMENT NOTES', [
+        ['Treatment / Handover Notes', p.paramedicDetails.additionalHandoverNotes],
+      ]);
+    }
+  }
+
+  // E. HANDOVER INFORMATION
+  renderSection('E. HANDOVER INFORMATION', [
+    ['Handover Date & Time', formatDocDateTime(p.paramedicDetails.handoverTime || handover.submittedAt || handover.updatedAt)],
+    ['Receiving Hospital / Dept', p.paramedicDetails.hospitalDestination || ''],
+    ['Handover Status', handover.status],
+    ['Paramedic Verification', p.verifiedByParamedic ? 'Verified by Paramedic' : 'Pending Verification'],
+    [
+      'ED Acceptance & Reconciliation',
+      handover.edReconciled
+        ? `Accepted & Reconciled${handover.reconciledBy ? ` (${handover.reconciledBy})` : ''}`
+        : 'Pending ED Acceptance',
+    ],
+  ]);
+
+  doc.setFontSize(7);
+  doc.setTextColor(148, 163, 184);
+  doc.text(
+    `F2R Official Clinical Handover Form  ·  ${handover.patientId} (${handover.encounterId})`,
+    marginX,
+    pageHeight - 6
+  );
+
+  return doc;
+}
+
+export function exportHandoverFormPdf(
+  handover: UnifiedClinicalHandoverRecord,
+  tokenId?: string
+): void {
+  const doc = createHandoverFormPdfDocument(handover, tokenId);
+  const safePatient = handover.patientId.replace(/[^a-zA-Z0-9_-]/g, '');
+  const safeEnc = handover.encounterId.replace(/[^a-zA-Z0-9_-]/g, '');
+  doc.save(`F2R-Handover-${safePatient}-${safeEnc}.pdf`);
 }

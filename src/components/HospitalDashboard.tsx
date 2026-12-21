@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import {
   Activity,
+  Archive,
   Bell,
   BellOff,
   CheckCircle2,
@@ -13,15 +14,18 @@ import {
   FileText,
   MoreHorizontal,
   RefreshCw,
+  Search,
   ShieldAlert,
   Radio,
   UserRound,
   HeartPulse,
+  X,
 } from 'lucide-react';
 import type {
   AuthenticatedClinician,
   ConfirmedRecord,
   AmbulanceTelemetryEvent,
+  HospitalAcceptedRecord,
   PatientClinicalProfile,
   PatientEncounter,
   UnifiedClinicalHandoverRecord,
@@ -43,16 +47,18 @@ import {
   createMockAmbulanceTransmission,
 } from '../lib/hospitalFeed';
 import {
+  acceptAndSaveHospitalRecord,
   ensureReconciledHandoverForPatient,
   getAllHandoverRecords,
   getAllPatients,
   getAllRecords,
+  getHospitalRecords,
   getPatientClinicalProfile,
   reconcileEntry,
   reconcileHandoverRecord,
-  savePatientClinicalProfile,
   saveRecord,
 } from '../lib/db';
+import { HandoverDocumentView } from './HandoverDocumentView';
 import { sortRecordsByHLC } from '../lib/hlc';
 import { EDQRScannerPanel } from './EDQRScannerPanel';
 
@@ -202,6 +208,9 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
   const [currentTime, setCurrentTime] = useState(() => new Date());
   const [selectedRecordForDetail, setSelectedRecordForDetail] = useState<ConfirmedRecord | null>(null);
   const [handovers, setHandovers] = useState<UnifiedClinicalHandoverRecord[]>([]);
+  const [hospitalRecords, setHospitalRecords] = useState<HospitalAcceptedRecord[]>([]);
+  const [hospitalSearch, setHospitalSearch] = useState('');
+  const [selectedHospitalDoc, setSelectedHospitalDoc] = useState<HospitalAcceptedRecord | null>(null);
   const [alertClinicalProfile, setAlertClinicalProfile] = useState<PatientClinicalProfile | null>(null);
 
   const audioContextRef = useRef<AudioContext | null>(null);
@@ -251,14 +260,16 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
 
   const refreshRecords = async () => {
     try {
-      const [data, allPatients, handoverRows] = await Promise.all([
+      const [data, allPatients, handoverRows, acceptedRows] = await Promise.all([
         getAllRecords(),
         getAllPatients(),
         getAllHandoverRecords(),
+        getHospitalRecords(),
       ]);
       setRecords(data);
       setPatients(allPatients);
       setHandovers(handoverRows);
+      setHospitalRecords(acceptedRows);
     } catch (e) {
       console.warn('Failed to fetch records in ED board:', e);
     }
@@ -347,15 +358,21 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
         savedRecord = reconciled || (await saveRecord(candidateRecord, false));
       }
       if (currentAlert.handoverRecord) {
-        await reconcileHandoverRecord(
-          currentAlert.handoverRecord.handoverId,
+        await acceptAndSaveHospitalRecord(
+          currentAlert.handoverRecord,
           `${DEFAULT_ED_ACTOR.displayName} · Trauma Bay 1`
         );
       } else if (activeAlertRecord.patientId) {
-        await ensureReconciledHandoverForPatient(
+        const ens = await ensureReconciledHandoverForPatient(
           activeAlertRecord.patientId,
           `${DEFAULT_ED_ACTOR.displayName} · Trauma Bay 1`
         );
+        if (ens) {
+          await acceptAndSaveHospitalRecord(
+            ens,
+            `${DEFAULT_ED_ACTOR.displayName} · Trauma Bay 1`
+          );
+        }
       }
     } catch (e) {
       console.warn('Failed saving reconciled record:', e);
@@ -409,17 +426,9 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
     scannedHandover: UnifiedClinicalHandoverRecord
   ): Promise<UnifiedClinicalHandoverRecord | null> => {
     const actorLabel = `${DEFAULT_ED_ACTOR.displayName} · Trauma Bay 1`;
-    const existingReconciled = await reconcileHandoverRecord(
-      scannedHandover.handoverId,
-      actorLabel
-    );
-    if (existingReconciled) {
-      await refreshRecords();
-      return existingReconciled;
-    }
+    const accepted = await acceptAndSaveHospitalRecord(scannedHandover, actorLabel);
+    await reconcileHandoverRecord(scannedHandover.handoverId, actorLabel).catch(() => undefined);
 
-    // Scanned offline from Phone Text QR or Web Link QR -> persist into local ED IndexedDB
-    await savePatientClinicalProfile(scannedHandover.clinicalProfile);
     for (const rec of scannedHandover.verifiedRecords) {
       await reconcileEntry({
         ...rec,
@@ -427,14 +436,10 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
         isReconciled: true,
         reconciledAt: new Date().toISOString(),
         syncStatus: 'SYNCED',
-      });
+      }).catch(() => undefined);
     }
-    const createdOrReconciled = await ensureReconciledHandoverForPatient(
-      scannedHandover.patientId,
-      actorLabel
-    );
     await refreshRecords();
-    return createdOrReconciled;
+    return accepted;
   };
 
   const handleCopySummary = async (targetRecords: ConfirmedRecord[], feedbackKey: string) => {
@@ -457,9 +462,9 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
   };
 
   return (
-    <div className="bg-[#06090F] text-slate-100 min-h-[calc(100vh-3.5rem)] sm:min-h-[calc(100vh-4rem)] pb-28 font-sans telemetry-grid select-text">
+    <div className="bg-[#06090F] text-slate-100 min-h-[calc(100vh-3.5rem)] sm:min-h-[calc(100vh-4rem)] pb-28 font-sans telemetry-grid select-text print:bg-white print:text-slate-900 print:min-h-0 print:pb-0">
       {/* ED RECEIVING SUB-HEADER */}
-      <div className="border-b border-white/[0.08] bg-[#080D16]/90 backdrop-blur-xl sticky top-14 sm:top-16 z-20 px-3.5 sm:px-6 lg:px-8 py-3 select-text">
+      <div className="border-b border-white/[0.08] bg-[#080D16]/90 backdrop-blur-xl sticky top-14 sm:top-16 z-20 px-3.5 sm:px-6 lg:px-8 py-3 select-text print:hidden">
         <div className="max-w-[1380px] mx-auto flex flex-wrap items-center justify-between gap-2.5 sm:gap-3">
           <div className="flex items-center gap-2.5 sm:gap-3">
             <span className="relative flex h-2.5 w-2.5 sm:h-3 sm:w-3 flex-shrink-0">
@@ -588,12 +593,12 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
         </div>
       </div>
 
-      <div className="max-w-[1380px] mx-auto px-3.5 sm:px-6 lg:px-8 py-5 sm:py-6 space-y-5 sm:space-y-6 select-text">
+      <div className="max-w-[1380px] mx-auto px-3.5 sm:px-6 lg:px-8 py-5 sm:py-6 space-y-5 sm:space-y-6 select-text print:max-w-none print:p-0 print:space-y-0">
         {/* INCOMING AMBULANCE HANDOVER CARD */}
         {currentAlert && activeAlertRecord ? (
           <section
             id="incoming-ambulance-card"
-            className={`rounded-3xl transition-all duration-300 overflow-hidden relative select-text ${
+            className={`rounded-3xl transition-all duration-300 overflow-hidden relative select-text print:hidden ${
               isFlashing
                 ? 'ed-panel border-2 animate-hospital-beacon'
                 : 'ed-panel border border-white/[0.1]'
@@ -940,7 +945,7 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
           </section>
         ) : (
           /* Clean Clinical Standby State */
-          <div className="ed-panel rounded-3xl p-8 sm:p-14 text-center space-y-5 select-text relative overflow-hidden">
+          <div className="ed-panel rounded-3xl p-8 sm:p-14 text-center space-y-5 select-text relative overflow-hidden print:hidden">
             <div className="relative w-20 h-20 mx-auto flex items-center justify-center">
               <span className="absolute inset-0 rounded-full border border-teal-500/25 animate-ping" />
               <span className="absolute inset-2 rounded-full border border-teal-400/20" />
@@ -975,7 +980,7 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
         {handovers.length > 0 && (
           <section
             id="ed-received-handovers-section"
-            className="ed-panel rounded-3xl p-4 sm:p-7 space-y-4 select-text border border-white/[0.08]"
+            className="ed-panel rounded-3xl p-4 sm:p-7 space-y-4 select-text border border-white/[0.08] print:hidden"
           >
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] pb-3.5">
               <div>
@@ -1048,8 +1053,8 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                           id={`btn-reconcile-handover-${h.handoverId}`}
                           type="button"
                           onClick={async () => {
-                            await reconcileHandoverRecord(
-                              h.handoverId,
+                            await acceptAndSaveHospitalRecord(
+                              h,
                               `${DEFAULT_ED_ACTOR.displayName} · Trauma Bay 1`
                             );
                             await refreshRecords();
@@ -1067,8 +1072,140 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
           </section>
         )}
 
+        {/* PERMANENT HOSPITAL ACCEPTED RECORDS ARCHIVE */}
+        <section
+          id="ed-permanent-records-section"
+          className="ed-panel rounded-3xl p-4 sm:p-7 space-y-4 select-text border border-emerald-500/20 print:hidden"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-white/[0.08] pb-3.5">
+            <div>
+              <h3 className="font-display text-sm sm:text-base font-bold text-white tracking-wide uppercase flex items-center gap-2">
+                <Archive className="w-4 h-4 text-emerald-400" />
+                <span>Hospital Accepted Records (Permanent Archive)</span>
+              </h3>
+              <p className="text-xs text-slate-400">
+                Retained indefinitely in local browser storage across refreshes and paramedic shift closures.
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  id="ed-hospital-archive-search"
+                  type="text"
+                  value={hospitalSearch}
+                  onChange={(e) => setHospitalSearch(e.target.value)}
+                  placeholder="Search Patient ID, Name, Encounter..."
+                  className="bg-[#06090F] border border-white/[0.12] rounded-xl pl-8 pr-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-teal-400 min-w-[220px]"
+                />
+              </div>
+              <span className="text-xs bg-emerald-500/15 text-emerald-300 font-bold tabular-nums px-2.5 py-1 rounded-full border border-emerald-500/30">
+                {hospitalRecords.length} Stored
+              </span>
+            </div>
+          </div>
+
+          {(() => {
+            const q = hospitalSearch.trim().toLowerCase();
+            const filtered = q
+              ? hospitalRecords.filter((rec) =>
+                  [
+                    rec.patientId,
+                    rec.encounterId,
+                    rec.patientName,
+                    rec.chiefComplaint,
+                    rec.handoverId,
+                  ].some((v) => v && v.toLowerCase().includes(q))
+                )
+              : hospitalRecords;
+
+            if (filtered.length === 0) {
+              return (
+                <div className="py-8 text-center text-xs text-slate-400">
+                  {hospitalRecords.length === 0
+                    ? 'No accepted hospital records yet. Scan or accept an incoming handover to store it permanently.'
+                    : `No accepted records match "${hospitalSearch}".`}
+                </div>
+              );
+            }
+
+            return (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs text-slate-200">
+                  <thead className="bg-white/[0.03] text-[10px] uppercase tracking-wider text-slate-400 border-b border-white/[0.08]">
+                    <tr>
+                      <th className="py-2.5 px-3">Patient</th>
+                      <th className="py-2.5 px-3">Encounter</th>
+                      <th className="py-2.5 px-3">Chief Complaint</th>
+                      <th className="py-2.5 px-3">Accepted By</th>
+                      <th className="py-2.5 px-3">Accepted At</th>
+                      <th className="py-2.5 px-3 text-right">Official Form</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-white/[0.06]">
+                    {filtered.map((rec) => (
+                      <tr key={rec.handoverId} className="hover:bg-white/[0.02]">
+                        <td className="py-2.5 px-3">
+                          <div className="font-mono font-bold text-white">{rec.patientId}</div>
+                          <div className="text-[11px] text-slate-400">
+                            {rec.patientName || 'Unknown'}
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-3 font-mono text-teal-300">{rec.encounterId}</td>
+                        <td className="py-2.5 px-3 text-slate-200">
+                          {rec.chiefComplaint || 'Not recorded'}
+                        </td>
+                        <td className="py-2.5 px-3 text-slate-300">{rec.acceptedBy}</td>
+                        <td className="py-2.5 px-3 font-mono text-[11px] text-slate-400">
+                          {new Date(rec.acceptedAt).toLocaleString()}
+                        </td>
+                        <td className="py-2.5 px-3 text-right">
+                          <button
+                            type="button"
+                            onClick={() => setSelectedHospitalDoc(rec)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-teal-500/15 hover:bg-teal-500/25 text-teal-200 border border-teal-500/30 text-[11px] font-semibold"
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                            <span>View Form</span>
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            );
+          })()}
+        </section>
+
+        {/* Modal to View/Print/Download Permanent Accepted Hospital Form */}
+        {selectedHospitalDoc && (
+          <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-start justify-center p-3 sm:p-6 overflow-y-auto print:static print:bg-white print:p-0">
+            <div className="w-full max-w-4xl bg-[#0B1120] border border-white/[0.14] rounded-2xl p-4 sm:p-5 space-y-3 my-4 print:border-0 print:p-0 print:bg-white">
+              <div className="flex items-center justify-between border-b border-white/[0.1] pb-2.5 print:hidden">
+                <div className="text-xs font-semibold text-slate-300">
+                  Permanent Hospital Record · <span className="font-mono text-white">{selectedHospitalDoc.patientId}</span> ({selectedHospitalDoc.encounterId})
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSelectedHospitalDoc(null)}
+                  className="p-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-slate-300"
+                  aria-label="Close hospital record viewer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <HandoverDocumentView
+                printableId="ed-scanned-patient-record"
+                handover={selectedHospitalDoc.handover}
+                hospitalName={selectedHospitalDoc.handover.clinicalProfile.paramedicDetails.hospitalDestination}
+              />
+            </div>
+          </div>
+        )}
+
         {/* INBOUND TREATMENT LOG */}
-        <section className="ed-panel rounded-3xl p-4 sm:p-7 space-y-4 select-text">
+        <section className="ed-panel rounded-3xl p-4 sm:p-7 space-y-4 select-text print:hidden">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] pb-3.5 select-text">
             <div>
               <div className="flex items-center gap-2.5 flex-wrap">

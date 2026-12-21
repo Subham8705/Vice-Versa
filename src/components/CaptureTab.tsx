@@ -160,11 +160,21 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
   } | null>(null);
 
   useEffect(() => {
-    const pid = activePatient?.id || 'PAT-001';
-    getPatientClinicalProfile(pid)
-      .then((p) => setPatientProfile(p))
+    const pid = activePatient?.id;
+    if (!pid) {
+      setPatientProfile(null);
+      return;
+    }
+    let cancelled = false;
+    getPatientClinicalProfile(pid, activePatient?.encounterId)
+      .then((p) => {
+        if (!cancelled) setPatientProfile(p);
+      })
       .catch(() => undefined);
-  }, [activePatient?.id]);
+    return () => {
+      cancelled = true;
+    };
+  }, [activePatient?.id, activePatient?.encounterId]);
 
   const persistInlineProfile = async (next: PatientClinicalProfile, showToast = false) => {
     setPatientProfile(next);
@@ -181,7 +191,8 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
   };
 
   const handleLogQuickVitals = async () => {
-    const pid = activePatient?.id || 'PAT-001';
+    const pid = activePatient?.id;
+    if (!pid) return;
     const parseNum = (v: string) => {
       const t = v.trim();
       if (!t) return null;
@@ -219,7 +230,8 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
   };
 
   const handleGenerateCaptureQR = async () => {
-    const pid = activePatient?.id || 'PAT-001';
+    const pid = activePatient?.id;
+    if (!pid) return;
     setIsGeneratingQR(true);
     try {
       if (patientProfile) {
@@ -448,10 +460,13 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
 
     setIsSealing(true);
     try {
-      const patientId = activePatient?.id || 'PAT-001';
-      const encounterId = activePatient?.encounterId || patientId;
-      const patientLabel = activePatient?.label || 'Patient 1';
-      const unitInfo = activePatient?.unitInfo || 'MEDIC-04 · ALS Rescue';
+      if (!activePatient?.id) {
+        throw new Error('No active patient chart selected.');
+      }
+      const patientId = activePatient.id;
+      const encounterId = activePatient.encounterId || patientId;
+      const patientLabel = activePatient.label || patientId;
+      const unitInfo = activePatient.unitInfo || 'MEDIC-04 · ALS Rescue';
 
       const prevHash = await getNextPreviousHash(patientId);
       const now = new Date();
