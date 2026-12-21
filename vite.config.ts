@@ -30,11 +30,190 @@ function excludeOversizedOrtWasm(): Plugin {
   };
 }
 
+function f2rHandoverApiMiddleware(): Plugin {
+  const envelopes = new Map<
+    string,
+    {
+      handoverId: string;
+      patientId: string;
+      encounterId: string;
+      encryptedEnvelope: string;
+      payloadSha256: string;
+      submittedAt: string;
+      hlcTimestamp: string;
+      receivedAt: string;
+      acknowledgedAt?: string;
+      acknowledgedBy?: string;
+    }
+  >();
+  const auditLog: Array<{ at: string; action: string; encounterId: string; actor: string }> = [];
+
+  const attachRoutes = (middlewares: {
+    use: (
+      path: string,
+      handler: (
+        req: {
+          method?: string;
+          url?: string;
+          headers: Record<string, string | string[] | undefined>;
+          on: (event: string, cb: (chunk: Buffer) => void) => void;
+        },
+        res: {
+          statusCode: number;
+          setHeader: (k: string, v: string) => void;
+          end: (body?: string) => void;
+        }
+      ) => void
+    ) => void;
+  }) => {
+    middlewares.use('/api/handover', (req, res) => {
+      const auth = String(req.headers.authorization || '');
+      if (!auth.startsWith('Bearer f2r-')) {
+        res.statusCode = 401;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ error: 'Unauthorized: valid F2R Bearer token required.' }));
+        return;
+      }
+
+      const reqPath = (req.url || '/').split('?')[0];
+
+      if (req.method === 'GET' && reqPath === '/pending') {
+        res.statusCode = 200;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(
+          JSON.stringify({
+            items: Array.from(envelopes.values()),
+            auditCount: auditLog.length,
+          })
+        );
+        return;
+      }
+
+      const ackMatch = /^\/([^/]+)\/ack$/.exec(reqPath);
+      if (ackMatch && req.method === 'GET') {
+        const encId = decodeURIComponent(ackMatch[1]);
+        const item = envelopes.get(encId);
+        res.statusCode = item ? 200 : 404;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(
+          JSON.stringify(
+            item
+              ? {
+                  encounterId: encId,
+                  acknowledged: Boolean(item.acknowledgedAt),
+                  acknowledgedAt: item.acknowledgedAt,
+                  acknowledgedBy: item.acknowledgedBy,
+                }
+              : { error: 'Encounter not found' }
+          )
+        );
+        return;
+      }
+
+      if (req.method === 'POST') {
+        let rawBody = '';
+        req.on('data', (chunk) => {
+          rawBody += chunk.toString('utf8');
+        });
+        req.on('end', () => {
+          try {
+            const parsed = JSON.parse(rawBody || '{}') as Record<string, unknown>;
+            if (ackMatch) {
+              const encId = decodeURIComponent(ackMatch[1]);
+              const existing = envelopes.get(encId);
+              if (!existing) {
+                res.statusCode = 404;
+                res.setHeader('Content-Type', 'application/json');
+                res.end(JSON.stringify({ error: 'Encounter not found' }));
+                return;
+              }
+              const ackAt = new Date().toISOString();
+              const ackBy = String(parsed.acknowledgedBy || 'ED Physician');
+              existing.acknowledgedAt = ackAt;
+              existing.acknowledgedBy = ackBy;
+              auditLog.push({ at: ackAt, action: 'ED_ACK', encounterId: encId, actor: ackBy });
+              res.statusCode = 200;
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ ok: true, encounterId: encId, acknowledgedAt: ackAt }));
+              return;
+            }
+
+            if (
+              !parsed.handoverId ||
+              !parsed.encounterId ||
+              !parsed.encryptedEnvelope ||
+              !parsed.payloadSha256
+            ) {
+              res.statusCode = 400;
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ error: 'Missing required encrypted handover fields.' }));
+              return;
+            }
+
+            const nowIso = new Date().toISOString();
+            const encId = String(parsed.encounterId);
+            envelopes.set(encId, {
+              handoverId: String(parsed.handoverId),
+              patientId: String(parsed.patientId || ''),
+              encounterId: encId,
+              encryptedEnvelope: String(parsed.encryptedEnvelope),
+              payloadSha256: String(parsed.payloadSha256),
+              submittedAt: String(parsed.submittedAt || nowIso),
+              hlcTimestamp: String(parsed.hlcTimestamp || ''),
+              receivedAt: nowIso,
+            });
+            auditLog.push({
+              at: nowIso,
+              action: 'ENVELOPE_STORED',
+              encounterId: encId,
+              actor: String(parsed.paramedicId || 'PARAMEDIC'),
+            });
+
+            res.statusCode = 202;
+            res.setHeader('Content-Type', 'application/json');
+            res.end(
+              JSON.stringify({
+                ok: true,
+                handoverId: parsed.handoverId,
+                encounterId: encId,
+                receivedAt: nowIso,
+              })
+            );
+          } catch {
+            res.statusCode = 400;
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify({ error: 'Invalid JSON payload' }));
+          }
+        });
+        return;
+      }
+
+      res.statusCode = 405;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ error: 'Method not allowed' }));
+    });
+  };
+
+  return {
+    name: 'f2r-handover-api-middleware',
+    configureServer(server) {
+      attachRoutes(server.middlewares);
+    },
+    configurePreviewServer(server) {
+      attachRoutes(server.middlewares);
+    },
+  };
+}
+
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [
     react(),
+<<<<<<< HEAD
     noiseSuppressionAudioWorkletVitePlugin(),
+=======
+    f2rHandoverApiMiddleware(),
+>>>>>>> origin/main
     excludeOversizedOrtWasm(),
     VitePWA({
       registerType: 'autoUpdate',

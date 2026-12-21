@@ -4,6 +4,7 @@ import {
   acknowledgeHandoverByDoctor,
   getDB,
   getHandoverById,
+  getHospitalRecordById,
 } from './db';
 import { sha256 } from './chain';
 import { nextHLCTimestamp } from './hlc';
@@ -471,12 +472,14 @@ export function buildCompactEmergencyPayload(
   const raw = {
     v: 2,
     pid: handover.patientId,
+    eid: handover.encounterId || p.encounterId,
     iid: handover.incidentId || p.emergency.incidentId,
     id: {
       n: p.identification.fullName,
       a: p.identification.age,
       au: p.identification.age !== null && p.identification.ageUnit === 'months' ? 'm' : undefined,
       g: encodeGenderShort(p.identification.gender),
+      dt: p.identification.dateOfBirth || undefined,
       s: p.identification.identificationStatus === 'Identified' ? 1 : undefined,
     },
     em: {
@@ -522,11 +525,13 @@ export function buildCompactEmergencyPayload(
     })),
     hd: {
       hid: handover.handoverId !== `HND-${handover.patientId}` ? handover.handoverId : undefined,
+      shid: handover.shiftId,
       tid: meta?.tokenId,
       p: p.paramedicDetails.paramedicId,
       u: p.paramedicDetails.ambulanceId,
       d: hospitalDest,
       t: p.paramedicDetails.handoverTime || handover.submittedAt || handover.updatedAt,
+      nt: p.paramedicDetails.additionalHandoverNotes || undefined,
       v: verificationCode,
       exp: meta?.expiresAt,
     },
@@ -542,6 +547,7 @@ function reconstructHandoverFromDecodedObject(parsed: any): DecodedHandoverQR | 
   // Support v2 optimized compact schema
   if (parsed.v === 2) {
     const pid = String(parsed.pid);
+    const eid = parsed.eid ? String(parsed.eid) : pid;
     const iid = parsed.iid ? String(parsed.iid) : '';
     const vCode = parsed.hd?.v;
     const edReconciled = vCode === 'R' || vCode === 'A';
@@ -572,7 +578,7 @@ function reconstructHandoverFromDecodedObject(parsed: any): DecodedHandoverQR | 
           eventId: `qr-evt-${idx}`,
           hlcTimestamp: `${new Date(t.t || nowIso).getTime()}:0001:MEDIC`,
           patientId: pid,
-          encounterId: pid,
+          encounterId: eid,
           drug: t.n || 'Treatment',
           procedureName: null,
           isProcedure: false,
@@ -601,7 +607,7 @@ function reconstructHandoverFromDecodedObject(parsed: any): DecodedHandoverQR | 
           eventId: `qr-evt-pr-${idx}`,
           hlcTimestamp: `${new Date(pr.t || nowIso).getTime()}:0001:MEDIC`,
           patientId: pid,
-          encounterId: pid,
+          encounterId: eid,
           drug: pr.n || 'Procedure',
           procedureName: pr.n || 'Procedure',
           isProcedure: true,
@@ -630,14 +636,15 @@ function reconstructHandoverFromDecodedObject(parsed: any): DecodedHandoverQR | 
 
     const clinicalProfile: PatientClinicalProfile = {
       patientId: pid,
-      encounterId: pid,
+      encounterId: eid,
+      shiftId: parsed.hd?.shid ? String(parsed.hd.shid) : undefined,
       identification: {
         patientId: pid,
         fullName: parsed.id?.n || '',
         age: typeof parsed.id?.a === 'number' ? parsed.id.a : null,
         ageUnit: parsed.id?.au === 'm' ? 'months' : 'years',
         gender: decodeGenderShort(parsed.id?.g),
-        dateOfBirth: '',
+        dateOfBirth: parsed.id?.dt || '',
         identificationStatus: parsed.id?.s === 1 || parsed.id?.n ? 'Identified' : 'Unidentified',
       },
       emergency: {
@@ -670,7 +677,7 @@ function reconstructHandoverFromDecodedObject(parsed: any): DecodedHandoverQR | 
         ambulanceId: parsed.hd?.u || '',
         hospitalDestination: hospDest,
         handoverTime: parsed.hd?.t || '',
-        additionalHandoverNotes: '',
+        additionalHandoverNotes: parsed.hd?.nt || '',
       },
       verifiedByParamedic: true,
       updatedAt: nowIso,
@@ -678,10 +685,11 @@ function reconstructHandoverFromDecodedObject(parsed: any): DecodedHandoverQR | 
     };
 
     const handover: UnifiedClinicalHandoverRecord = {
-      handoverId: parsed.hd?.hid || `HND-${pid}`,
+      handoverId: parsed.hd?.hid || `HND-${eid}`,
       patientId: pid,
-      encounterId: pid,
+      encounterId: eid,
       incidentId: iid,
+      shiftId: parsed.hd?.shid ? String(parsed.hd.shid) : undefined,
       hlcTimestamp: nextHLCTimestamp(),
       createdAt: nowIso,
       updatedAt: nowIso,
@@ -1749,7 +1757,9 @@ async function issueOrReuseHandoverQRToken(params: {
     tokenId,
     handoverId: handover.handoverId,
     patientId: handover.patientId,
+    encounterId: handover.encounterId,
     incidentId: handover.incidentId,
+    shiftId: handover.shiftId,
     hospitalName,
     qrPayloadUrl,
     status: 'ACTIVE',
@@ -2374,8 +2384,19 @@ export async function resolveEDScannedQR(params: {
       decodedEncrypted.expiresAt,
       nowMs
     );
-    const localHandover = await getHandoverById(decodedEncrypted.handover.handoverId);
-    const resolvedHandover = localHandover || decodedEncrypted.handover;
+    // Display strictly the decrypted QR payload; only enrich with ED acceptance status
+    // if this handover has already been accepted in the permanent hospital archive.
+    const hospitalAccepted = await getHospitalRecordById(decodedEncrypted.handover.handoverId);
+    const resolvedHandover: UnifiedClinicalHandoverRecord = hospitalAccepted
+      ? {
+          ...decodedEncrypted.handover,
+          edReconciled: true,
+          status: hospitalAccepted.handover.status,
+          reconciledBy: hospitalAccepted.acceptedBy,
+          reconciledAt: hospitalAccepted.acceptedAt,
+          doctorAcknowledged: hospitalAccepted.handover.doctorAcknowledged,
+        }
+      : decodedEncrypted.handover;
 
     if (actor) {
       await recordQRAccessLog({
@@ -2437,10 +2458,17 @@ export async function resolveEDScannedQR(params: {
   const decodedWeb = decodeHandoverQRPayload(trimmed);
   if (decodedWeb) {
     await assertTokenActiveInRegistry(decodedWeb.tokenId, decodedWeb.expiresAt, nowMs);
-
-    // Prefer richer local handover record when present on the same device
-    const localHandover = await getHandoverById(decodedWeb.handover.handoverId);
-    const resolvedHandover = localHandover || decodedWeb.handover;
+    const hospitalAccepted = await getHospitalRecordById(decodedWeb.handover.handoverId);
+    const resolvedHandover: UnifiedClinicalHandoverRecord = hospitalAccepted
+      ? {
+          ...decodedWeb.handover,
+          edReconciled: true,
+          status: hospitalAccepted.handover.status,
+          reconciledBy: hospitalAccepted.acceptedBy,
+          reconciledAt: hospitalAccepted.acceptedAt,
+          doctorAcknowledged: hospitalAccepted.handover.doctorAcknowledged,
+        }
+      : decodedWeb.handover;
 
     if (actor) {
       await recordQRAccessLog({
@@ -2461,9 +2489,7 @@ export async function resolveEDScannedQR(params: {
       tokenId: decodedWeb.tokenId,
       hospitalName: decodedWeb.hospitalName,
       expiresAt: decodedWeb.expiresAt,
-      verificationNote: localHandover
-        ? 'Decoded Web Record Link QR and matched local IndexedDB clinical record.'
-        : 'Decoded locally from portable Web Record Link QR payload.',
+      verificationNote: 'Decoded locally from portable Web Record Link QR payload.',
     };
   }
 

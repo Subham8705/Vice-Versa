@@ -23,7 +23,7 @@ export const Header: React.FC<HeaderProps> = ({
 
   return (
     <header
-      className={`h-14 sm:h-16 border-b sticky top-0 z-30 transition-colors duration-300 backdrop-blur-xl ${
+      className={`h-14 sm:h-16 border-b sticky top-0 z-30 transition-colors duration-300 backdrop-blur-xl print:hidden ${
         isHospital
           ? 'bg-[#070B13]/90 border-white/[0.08] text-slate-100 shadow-[0_4px_24px_rgba(0,0,0,0.45)]'
           : 'bg-white/90 border-slate-200/80 text-slate-900 shadow-[0_1px_12px_rgba(15,23,42,0.04)]'
