@@ -363,3 +363,136 @@ export interface AmbulanceTelemetryEvent {
   receivedAt: string;
   handoverRecord?: UnifiedClinicalHandoverRecord;
 }
+
+export type HandoverChannel = 'internet' | 'radio' | 'qr';
+
+export type InternetTransferStatus = 'QUEUED' | 'TRANSMITTING' | 'DELIVERED' | 'FAILED';
+
+export interface InternetQueueItem {
+  handoverId: string;
+  patientId: string;
+  encounterId: string;
+  encryptedEnvelope: string;
+  payloadSha256: string;
+  status: InternetTransferStatus;
+  attempts: number;
+  maxAttempts: number;
+  nextRetryAt: number;
+  createdAt: string;
+  updatedAt: string;
+  deliveredAt?: string;
+  acknowledgedBy?: string;
+  lastError?: string;
+}
+
+export type RadioPriority = 'CRITICAL' | 'URGENT' | 'PRIORITY';
+
+export interface RadioSimulationConfig {
+  radioEnabled: boolean;
+  distanceKm: 1 | 3 | 5;
+  signalStrengthPct: number;
+  transmissionDelayMs: number;
+  packetLossPct: number;
+  receiverUnavailable: boolean;
+  ackEnabled: boolean;
+}
+
+export interface RadioCompactAlert {
+  v: 1;
+  mid: string;
+  pid: string;
+  eid: string;
+  pri: RadioPriority;
+  eta?: string;
+  vs?: {
+    bp?: string;
+    hr?: number;
+    o2?: number;
+    gcs?: number;
+  };
+  ts: string;
+  seq: number;
+  sig: string;
+  exp: string;
+}
+
+export type RadioQueueStatus =
+  | 'QUEUED'
+  | 'TRANSMITTING'
+  | 'SENT_AWAITING_ACK'
+  | 'ACKNOWLEDGED'
+  | 'FAILED'
+  | 'EXPIRED';
+
+export interface RadioQueueItem {
+  messageId: string;
+  patientId: string;
+  encounterId: string;
+  alert: RadioCompactAlert;
+  payloadBytes: number;
+  status: RadioQueueStatus;
+  attempts: number;
+  createdAt: string;
+  updatedAt: string;
+  acknowledgedAt?: string;
+  acknowledgedBy?: string;
+  lastError?: string;
+}
+
+export type HospitalIncomingEncounterStatus =
+  | 'ALERT_RECEIVED'
+  | 'AWAITING_FULL_RECORD'
+  | 'FULL_RECORD_RECEIVED'
+  | 'AWAITING_QR'
+  | 'ACCEPTED'
+  | 'RECONCILED'
+  | 'TRANSFER_FAILED';
+
+export interface HospitalIncomingEncounter {
+  encounterId: string;
+  patientId: string;
+  patientRef: string;
+  receivedThrough: HandoverChannel;
+  channelsUsed: HandoverChannel[];
+  priority: RadioPriority;
+  eta?: string;
+  essentialVitals?: RadioCompactAlert['vs'];
+  receivedAt: string;
+  updatedAt: string;
+  status: HospitalIncomingEncounterStatus;
+  // Explicit, unmerged 6-stage handover status flags
+  alertTransmitted?: boolean;
+  alertReceived?: boolean;
+  alertAcknowledged?: boolean;
+  fullRecordReceived?: boolean;
+  hospitalAccepted?: boolean;
+  reconciled?: boolean;
+  acknowledgedAt?: string;
+  acknowledgedBy?: string;
+  acceptedAt?: string;
+  acceptedBy?: string;
+  reconciledAt?: string;
+  reconciledBy?: string;
+  fullRecordHandover?: UnifiedClinicalHandoverRecord;
+  radioMessageId?: string;
+  payloadIntegritySha256?: string;
+  transferAudit: Array<{
+    channel: HandoverChannel;
+    event: string;
+    at: string;
+    detail?: string;
+  }>;
+}
+
+export interface HandoverChannelState {
+  encounterId: string;
+  patientId: string;
+  handoverId: string;
+  selectedChannel: HandoverChannel | null;
+  internetStatus: InternetTransferStatus | 'IDLE';
+  radioStatus: RadioQueueStatus | 'IDLE';
+  qrStatus: 'READY' | 'STALE' | 'SCANNED' | 'IDLE';
+  qrStaleReason?: string;
+  qrGeneratedProfileHash?: string;
+  lastUpdatedAt: string;
+}

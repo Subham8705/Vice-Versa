@@ -1,13 +1,18 @@
 import Dexie, { type Table } from 'dexie';
 import type {
   ConfirmedRecord,
+  HandoverChannelState,
   HospitalAcceptedRecord,
+  HospitalIncomingEncounter,
+  InternetQueueItem,
   ParamedicShift,
   PatientClinicalProfile,
   PatientEncounter,
   ProvenanceSummary,
   QRAccessLogEntry,
   QRTokenRecord,
+  RadioPriority,
+  RadioQueueItem,
   SyncStatus,
   UnifiedClinicalHandoverRecord,
   VitalSignObservation,
@@ -68,6 +73,10 @@ export class F2RDexieDatabase extends Dexie {
   hospitalRecords!: Table<HospitalAcceptedRecord, string>;
   qrTokens!: Table<QRTokenRecord, string>;
   qrAccessLogs!: Table<QRAccessLogEntry, number>;
+  internetQueue!: Table<InternetQueueItem, string>;
+  radioQueue!: Table<RadioQueueItem, string>;
+  hospitalIncomingEncounters!: Table<HospitalIncomingEncounter, string>;
+  channelStates!: Table<HandoverChannelState, string>;
 
   constructor(name: string = DB_NAME) {
     super(name);
@@ -233,6 +242,29 @@ export class F2RDexieDatabase extends Dexie {
           }
         }
       });
+
+    // Version 5: Three-channel handover queues, hospital incoming encounter hub & channel state
+    this.version(5).stores({
+      shifts: '&shiftId, status, startedAt, endedAt',
+      patients: '&id, encounterId, shiftId, createdAt, updatedAt, status',
+      entries:
+        '&eventId, id, patientId, encounterId, shiftId, hlcTimestamp, administeredAt, timestamp, syncStatus, edReconciled',
+      appState: '&key',
+      patientClinicalProfiles: '&patientId, encounterId, shiftId, updatedAt, hlcTimestamp',
+      encounterProfiles: '&encounterId, patientId, shiftId, updatedAt, hlcTimestamp',
+      handoverRecords:
+        '&handoverId, patientId, encounterId, incidentId, shiftId, status, hlcTimestamp, createdAt',
+      hospitalRecords:
+        '&handoverId, patientId, encounterId, incidentId, acceptedAt, hlcTimestamp',
+      qrTokens:
+        '&tokenHash, tokenId, handoverId, patientId, encounterId, shiftId, status, expiresAt, createdAt',
+      qrAccessLogs: '++id, tokenId, handoverId, patientId, accessedAt, outcome',
+      internetQueue: '&handoverId, patientId, encounterId, status, nextRetryAt, updatedAt',
+      radioQueue: '&messageId, patientId, encounterId, status, updatedAt',
+      hospitalIncomingEncounters:
+        '&encounterId, patientId, receivedThrough, status, receivedAt, updatedAt',
+      channelStates: '&encounterId, patientId, handoverId, lastUpdatedAt',
+    });
   }
 }
 
@@ -1274,7 +1306,13 @@ export async function acceptAndSaveHospitalRecord(
   const db = getDB();
   return db.transaction(
     'rw',
-    [db.hospitalRecords, db.handoverRecords, db.entries, db.patients],
+    [
+      db.hospitalRecords,
+      db.handoverRecords,
+      db.entries,
+      db.patients,
+      db.hospitalIncomingEncounters,
+    ],
     async () => {
       const nowIso = new Date().toISOString();
       const reconciledEntries: ConfirmedRecord[] = [];
@@ -1323,6 +1361,35 @@ export async function acceptAndSaveHospitalRecord(
       }
 
       const saved = await upsertHospitalAcceptedRecord(updatedHandover, acceptedBy);
+
+      const existingIncoming = await db.hospitalIncomingEncounters.get(
+        updatedHandover.encounterId
+      );
+      if (existingIncoming) {
+        await db.hospitalIncomingEncounters.put({
+          ...existingIncoming,
+          status: 'RECONCILED',
+          fullRecordReceived: true,
+          hospitalAccepted: true,
+          reconciled: true,
+          acceptedAt: existingIncoming.acceptedAt || nowIso,
+          acceptedBy: existingIncoming.acceptedBy || acceptedBy,
+          reconciledAt: nowIso,
+          reconciledBy: acceptedBy,
+          fullRecordHandover: saved.handover,
+          updatedAt: nowIso,
+          transferAudit: [
+            ...existingIncoming.transferAudit,
+            {
+              channel: existingIncoming.receivedThrough,
+              event: 'ED_ACCEPTED_AND_RECONCILED',
+              at: nowIso,
+              detail: `Accepted & reconciled by ${acceptedBy}`,
+            },
+          ],
+        });
+      }
+
       return saved.handover;
     }
   );
@@ -1407,4 +1474,161 @@ export async function acknowledgeHandoverByDoctor(
     await upsertHospitalAcceptedRecord(updated, existingHospital?.acceptedBy || doctorName);
   }
   return updated;
+}
+
+/**
+ * Upserts a hospital incoming encounter strictly keyed by `encounterId`, merging
+ * Radio alerts with subsequent Internet or QR full clinical records without creating duplicates.
+ */
+export async function upsertHospitalIncomingEncounter(params: {
+  encounterId: string;
+  patientId: string;
+  patientRef?: string;
+  receivedThrough: 'internet' | 'radio' | 'qr';
+  priority?: RadioPriority;
+  eta?: string;
+  essentialVitals?: HospitalIncomingEncounter['essentialVitals'];
+  status: HospitalIncomingEncounter['status'];
+  fullRecordHandover?: UnifiedClinicalHandoverRecord;
+  radioMessageId?: string;
+  payloadIntegritySha256?: string;
+  auditEvent: string;
+  auditDetail?: string;
+}): Promise<HospitalIncomingEncounter> {
+  const db = getDB();
+  return db.transaction('rw', db.hospitalIncomingEncounters, async () => {
+    const existing = await db.hospitalIncomingEncounters.get(params.encounterId);
+    const nowIso = new Date().toISOString();
+
+    const channelsSet = new Set<'internet' | 'radio' | 'qr'>(existing?.channelsUsed ?? []);
+    channelsSet.add(params.receivedThrough);
+
+    const nextAudit = [
+      ...(existing?.transferAudit ?? []),
+      {
+        channel: params.receivedThrough,
+        event: params.auditEvent,
+        at: nowIso,
+        detail: params.auditDetail,
+      },
+    ];
+
+    const resolvedFull = params.fullRecordHandover ?? existing?.fullRecordHandover;
+    let nextStatus = params.status;
+    if (existing?.status === 'RECONCILED') {
+      nextStatus = 'RECONCILED';
+    } else if (existing?.status === 'ACCEPTED' && !params.fullRecordHandover) {
+      nextStatus = 'ACCEPTED';
+    } else if (
+      resolvedFull &&
+      (nextStatus === 'ALERT_RECEIVED' || nextStatus === 'AWAITING_FULL_RECORD')
+    ) {
+      nextStatus = 'FULL_RECORD_RECEIVED';
+    }
+
+    const alertReceived =
+      Boolean(existing?.alertReceived) ||
+      params.receivedThrough === 'radio' ||
+      params.receivedThrough === 'internet';
+    const fullRecordReceived = Boolean(resolvedFull);
+    const hospitalAccepted =
+      Boolean(existing?.hospitalAccepted) ||
+      nextStatus === 'ACCEPTED' ||
+      nextStatus === 'RECONCILED';
+    const reconciled =
+      Boolean(existing?.reconciled) || nextStatus === 'RECONCILED';
+
+    const merged: HospitalIncomingEncounter = {
+      encounterId: params.encounterId,
+      patientId: params.patientId || existing?.patientId || params.encounterId,
+      patientRef: params.patientRef || existing?.patientRef || params.patientId,
+      receivedThrough: params.fullRecordHandover
+        ? params.receivedThrough
+        : existing?.receivedThrough || params.receivedThrough,
+      channelsUsed: Array.from(channelsSet),
+      priority: params.priority || existing?.priority || 'URGENT',
+      eta: params.eta || existing?.eta,
+      essentialVitals: params.essentialVitals || existing?.essentialVitals,
+      receivedAt: existing?.receivedAt || nowIso,
+      updatedAt: nowIso,
+      status: nextStatus,
+      alertTransmitted:
+        Boolean(existing?.alertTransmitted) ||
+        params.receivedThrough === 'radio' ||
+        params.receivedThrough === 'internet',
+      alertReceived,
+      alertAcknowledged: Boolean(existing?.alertAcknowledged || existing?.acknowledgedAt),
+      fullRecordReceived,
+      hospitalAccepted,
+      reconciled,
+      acknowledgedAt: existing?.acknowledgedAt,
+      acknowledgedBy: existing?.acknowledgedBy,
+      acceptedAt: existing?.acceptedAt,
+      acceptedBy: existing?.acceptedBy,
+      reconciledAt: existing?.reconciledAt,
+      reconciledBy: existing?.reconciledBy,
+      fullRecordHandover: resolvedFull,
+      radioMessageId: params.radioMessageId || existing?.radioMessageId,
+      payloadIntegritySha256:
+        params.payloadIntegritySha256 || existing?.payloadIntegritySha256,
+      transferAudit: nextAudit,
+    };
+
+    await db.hospitalIncomingEncounters.put(merged);
+    return merged;
+  });
+}
+
+export async function getHospitalIncomingEncounters(): Promise<HospitalIncomingEncounter[]> {
+  const db = getDB();
+  const rows = await db.hospitalIncomingEncounters.toArray();
+  return rows.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
+export async function acknowledgeIncomingEncounterInED(
+  encounterId: string,
+  acknowledgedBy: string = 'ED Physician · Trauma Bay 1'
+): Promise<HospitalIncomingEncounter | null> {
+  const db = getDB();
+  const existing = await db.hospitalIncomingEncounters.get(encounterId);
+  if (!existing) return null;
+  const nowIso = new Date().toISOString();
+  const nextStatus: HospitalIncomingEncounter['status'] = existing.fullRecordHandover
+    ? existing.status === 'RECONCILED'
+      ? 'RECONCILED'
+      : 'ACCEPTED'
+    : 'AWAITING_FULL_RECORD';
+
+  const updated: HospitalIncomingEncounter = {
+    ...existing,
+    status: nextStatus,
+    alertAcknowledged: true,
+    acknowledgedAt: existing.acknowledgedAt || nowIso,
+    acknowledgedBy: existing.acknowledgedBy || acknowledgedBy,
+    updatedAt: nowIso,
+    transferAudit: [
+      ...existing.transferAudit,
+      {
+        channel: existing.receivedThrough,
+        event: 'ED_ACKNOWLEDGED',
+        at: nowIso,
+        detail: `Acknowledged by ${acknowledgedBy}`,
+      },
+    ],
+  };
+  await db.hospitalIncomingEncounters.put(updated);
+  return updated;
+}
+
+export async function saveChannelState(state: HandoverChannelState): Promise<HandoverChannelState> {
+  const db = getDB();
+  await db.channelStates.put(state);
+  return state;
+}
+
+export async function getChannelState(
+  encounterId: string
+): Promise<HandoverChannelState | undefined> {
+  const db = getDB();
+  return db.channelStates.get(encounterId);
 }

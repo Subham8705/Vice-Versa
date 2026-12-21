@@ -25,6 +25,7 @@ import {
   resolveEDScannedQR,
   type EDScannedQRResult,
 } from '../lib/qrHandover';
+import { recordEDQRScanIntoIncomingHub } from '../lib/handoverManager';
 import { HandoverDocumentView } from './HandoverDocumentView';
 
 interface EDQRScannerPanelProps {
@@ -32,6 +33,7 @@ interface EDQRScannerPanelProps {
   onReconcileScannedHandover: (
     handover: UnifiedClinicalHandoverRecord
   ) => Promise<UnifiedClinicalHandoverRecord | null>;
+  onScannedIntoHub?: () => void;
 }
 
 async function decodeImageFileWithJsQR(file: File): Promise<string | null> {
@@ -74,6 +76,7 @@ async function decodeImageFileWithJsQR(file: File): Promise<string | null> {
 export const EDQRScannerPanel: React.FC<EDQRScannerPanelProps> = ({
   actor,
   onReconcileScannedHandover,
+  onScannedIntoHub,
 }) => {
   const reactId = useId().replace(/:/g, '');
   const readerElementId = `f2r-ed-qr-reader-${reactId}`;
@@ -134,6 +137,8 @@ export const EDQRScannerPanel: React.FC<EDQRScannerPanelProps> = ({
         scanInput: rawPayload,
         actor,
       });
+      await recordEDQRScanIntoIncomingHub(resolved.handover, resolved.tokenId);
+      onScannedIntoHub?.();
       setScannedResult(resolved);
       setManualTextInput('');
       setLastAttemptedPayload('');

@@ -50,6 +50,7 @@ import {
   revokePatientQRToken,
   type GeneratedQRResult,
 } from '../lib/qrHandover';
+import { markQrGeneratedForEncounter } from '../lib/handoverManager';
 import { computeDeterministicEventId, nextHLCTimestamp } from '../lib/hlc';
 import { formatTimeHHMM, formatInterventionDisplay, buildFHIRMedicationAdministration } from '../lib/fhir';
 import {
@@ -101,6 +102,7 @@ interface CaptureTabProps {
   onNavigateToRunSheet?: () => void;
   onNavigateToClinicalInfo?: () => void;
   recordCount?: number;
+  embeddedUnifiedMode?: boolean;
 }
 
 export const CaptureTab: React.FC<CaptureTabProps> = ({
@@ -110,6 +112,7 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
   onNavigateToRunSheet,
   onNavigateToClinicalInfo,
   recordCount = 0,
+  embeddedUnifiedMode = false,
 }) => {
   const [inputText, setInputText] = useState('');
   const [isListening, setIsListening] = useState(false);
@@ -254,6 +257,7 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
         hospitalName:
           patientProfile?.paramedicDetails.hospitalDestination || DEFAULT_HOSPITAL_NAME,
       });
+      await markQrGeneratedForEncounter(handover);
       setQrModalState({ handover, qrResult });
     } catch (err) {
       alert(err instanceof Error ? err.message : 'Unable to generate Patient QR code.');
@@ -551,11 +555,12 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
         isReconciled: false,
       };
 
-      // Ensure any inline patient clinical edits & pending quick vitals are saved & synced to ED handover
-      if (patientProfile) {
-        await savePatientClinicalProfile(patientProfile);
+      if (!embeddedUnifiedMode) {
+        if (patientProfile) {
+          await savePatientClinicalProfile(patientProfile);
+        }
+        await handleLogQuickVitals();
       }
-      await handleLogQuickVitals();
 
       // Saves to Dexie IndexedDB and triggers real-time broadcast to Hospital ED View
       const persistedRecord = await saveRecord(sealedRecord, false);
@@ -597,8 +602,9 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
   };
 
   return (
-    <div className="space-y-4 pb-28 md:pb-8">
-      {/* ACTIVE EMS DISPATCH CONTEXT BAR (Authentic Healthcare Product Header) */}
+    <div className={embeddedUnifiedMode ? 'space-y-4' : 'space-y-4 pb-28 md:pb-8'}>
+      {/* ACTIVE EMS DISPATCH CONTEXT BAR (Hidden in unified workspace to avoid clutter) */}
+      {!embeddedUnifiedMode && (
       <div className="clinical-card rounded-2xl px-4 py-2.5 flex items-center justify-between gap-3">
         <div className="flex items-center gap-3 min-w-0">
           <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-gradient-to-br from-teal-600 to-cyan-700 text-white flex items-center justify-center shadow-sm flex-shrink-0">
@@ -645,9 +651,10 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
           )}
         </div>
       </div>
+      )}
 
-      {/* INLINE PARAMEDIC PATIENT DETAILS & VITALS CARD */}
-      {patientProfile && (
+      {/* INLINE PARAMEDIC PATIENT DETAILS & VITALS CARD (Hidden in unified workspace) */}
+      {!embeddedUnifiedMode && patientProfile && (
         <section className="clinical-card rounded-3xl overflow-hidden">
           <div className="px-4 sm:px-6 py-3 border-b border-slate-100 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">

@@ -636,45 +636,31 @@ export function createHandoverFormPdfDocument(
   if (p.medicalHistory.existingConditions) {
     vitalRows.push(['Existing Conditions', p.medicalHistory.existingConditions]);
   }
-  renderSection('C. VITAL SIGNS AND ASSESSMENT', vitalRows);
+  renderSection('C. VITALS AND CLINICAL ASSESSMENT', vitalRows);
 
-  // D. TREATMENT ADMINISTERED
+  // D. VERIFIED MEDICATIONS AND TREATMENTS
   const meds = handover.verifiedRecords.filter((r) => !r.isProcedure);
   const procs = handover.verifiedRecords.filter((r) => r.isProcedure);
-  if (meds.length > 0 || procs.length > 0 || p.paramedicDetails.additionalHandoverNotes) {
+  if (meds.length > 0 || p.paramedicDetails.additionalHandoverNotes) {
     if (y > pageHeight - 32) {
       doc.addPage();
       y = 12;
     }
-    const txBody: string[][] = [];
-    meds.forEach((m) => {
-      txBody.push([
-        'Medication',
+    if (meds.length > 0) {
+      const medBody = meds.map((m) => [
         m.drug,
         m.unit !== 'N/A' || m.dose !== 0 ? `${m.dose} ${m.unit !== 'N/A' ? m.unit : ''}`.trim() : 'Recorded',
         m.route !== 'N/A' ? m.route : '-',
         formatTimeHHMMSS(m.administeredAt),
       ]);
-    });
-    procs.forEach((pr) => {
-      txBody.push([
-        'Procedure',
-        pr.procedureName || pr.drug,
-        '-',
-        '-',
-        formatTimeHHMMSS(pr.administeredAt),
-      ]);
-    });
-
-    if (txBody.length > 0) {
       autoTable(doc, {
         startY: y,
         tableWidth: contentWidth,
         head: [
-          [{ content: 'D. TREATMENT ADMINISTERED', colSpan: 5, styles: { fillColor: [241, 245, 249], textColor: [15, 23, 42], fontStyle: 'bold', fontSize: 9.5 } }],
-          ['Type', 'Medication / Procedure', 'Dose / Strength', 'Route', 'Time'],
+          [{ content: 'D. VERIFIED MEDICATIONS AND TREATMENTS', colSpan: 4, styles: { fillColor: [241, 245, 249], textColor: [15, 23, 42], fontStyle: 'bold', fontSize: 9.5 } }],
+          ['Medication / Treatment', 'Dose / Strength', 'Route', 'Time'],
         ],
-        body: txBody,
+        body: medBody,
         theme: 'grid',
         margin: { left: marginX, right: marginX },
         rowPageBreak: 'avoid',
@@ -688,11 +674,10 @@ export function createHandoverFormPdfDocument(
           overflow: 'linebreak',
         },
         columnStyles: {
-          0: { cellWidth: 26, fontStyle: 'bold' },
-          1: { cellWidth: 68 },
-          2: { cellWidth: 38 },
-          3: { cellWidth: 28 },
-          4: { cellWidth: contentWidth - 160 },
+          0: { cellWidth: 74, fontStyle: 'bold' },
+          1: { cellWidth: 42 },
+          2: { cellWidth: 36 },
+          3: { cellWidth: contentWidth - 152 },
         },
         headStyles: {
           fillColor: [248, 250, 252],
@@ -711,8 +696,54 @@ export function createHandoverFormPdfDocument(
     }
   }
 
-  // E. HANDOVER INFORMATION
-  renderSection('E. HANDOVER INFORMATION', [
+  // E. PROCEDURES
+  if (procs.length > 0) {
+    if (y > pageHeight - 32) {
+      doc.addPage();
+      y = 12;
+    }
+    const procBody = procs.map((pr) => [
+      pr.procedureName || pr.drug,
+      pr.verifiedByParamedic ? 'Verified' : 'Recorded',
+      formatTimeHHMMSS(pr.administeredAt),
+    ]);
+    autoTable(doc, {
+      startY: y,
+      tableWidth: contentWidth,
+      head: [
+        [{ content: 'E. PROCEDURES', colSpan: 3, styles: { fillColor: [241, 245, 249], textColor: [15, 23, 42], fontStyle: 'bold', fontSize: 9.5 } }],
+        ['Procedure Performed', 'Verification', 'Time'],
+      ],
+      body: procBody,
+      theme: 'grid',
+      margin: { left: marginX, right: marginX },
+      rowPageBreak: 'avoid',
+      showHead: 'everyPage',
+      styles: {
+        fontSize: 9,
+        cellPadding: 2.5,
+        textColor: [30, 41, 59],
+        lineColor: [203, 213, 225],
+        lineWidth: 0.25,
+        overflow: 'linebreak',
+      },
+      columnStyles: {
+        0: { cellWidth: 112, fontStyle: 'bold' },
+        1: { cellWidth: 40 },
+        2: { cellWidth: contentWidth - 152 },
+      },
+      headStyles: {
+        fillColor: [248, 250, 252],
+        textColor: [51, 65, 85],
+        fontStyle: 'bold',
+      },
+    });
+    const finalY = (doc as jsPDF & { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY;
+    y = (finalY ?? y + 24) + 4.5;
+  }
+
+  // F. HANDOVER AND ACCEPTANCE INFORMATION
+  renderSection('F. HANDOVER AND ACCEPTANCE INFORMATION', [
     ['Handover Date & Time', formatDocDateTime(p.paramedicDetails.handoverTime || handover.submittedAt || handover.updatedAt)],
     ['Receiving Hospital / Dept', p.paramedicDetails.hospitalDestination || ''],
     ['Handover Status', handover.status],

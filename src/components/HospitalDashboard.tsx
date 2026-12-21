@@ -26,6 +26,7 @@ import type {
   ConfirmedRecord,
   AmbulanceTelemetryEvent,
   HospitalAcceptedRecord,
+  HospitalIncomingEncounter,
   PatientClinicalProfile,
   PatientEncounter,
   UnifiedClinicalHandoverRecord,
@@ -48,16 +49,25 @@ import {
 } from '../lib/hospitalFeed';
 import {
   acceptAndSaveHospitalRecord,
+  acknowledgeIncomingEncounterInED,
   ensureReconciledHandoverForPatient,
   getAllHandoverRecords,
   getAllPatients,
   getAllRecords,
+  getHospitalIncomingEncounters,
   getHospitalRecords,
   getPatientClinicalProfile,
   reconcileEntry,
   reconcileHandoverRecord,
   saveRecord,
+  upsertHospitalIncomingEncounter,
 } from '../lib/db';
+import { acknowledgeInternetHandover } from '../lib/internetTransfer';
+import {
+  acknowledgeRadioAlertInED,
+  BroadcastChannelRadioTransport,
+  receiveSimulatedRadioAlertInED,
+} from '../lib/radioSimulator';
 import { HandoverDocumentView } from './HandoverDocumentView';
 import { sortRecordsByHLC } from '../lib/hlc';
 import { EDQRScannerPanel } from './EDQRScannerPanel';
@@ -208,9 +218,11 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
   const [currentTime, setCurrentTime] = useState(() => new Date());
   const [selectedRecordForDetail, setSelectedRecordForDetail] = useState<ConfirmedRecord | null>(null);
   const [handovers, setHandovers] = useState<UnifiedClinicalHandoverRecord[]>([]);
+  const [incomingEncounters, setIncomingEncounters] = useState<HospitalIncomingEncounter[]>([]);
   const [hospitalRecords, setHospitalRecords] = useState<HospitalAcceptedRecord[]>([]);
   const [hospitalSearch, setHospitalSearch] = useState('');
   const [selectedHospitalDoc, setSelectedHospitalDoc] = useState<HospitalAcceptedRecord | null>(null);
+  const [selectedIncomingDoc, setSelectedIncomingDoc] = useState<HospitalIncomingEncounter | null>(null);
   const [alertClinicalProfile, setAlertClinicalProfile] = useState<PatientClinicalProfile | null>(null);
 
   const audioContextRef = useRef<AudioContext | null>(null);
@@ -260,15 +272,17 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
 
   const refreshRecords = async () => {
     try {
-      const [data, allPatients, handoverRows, acceptedRows] = await Promise.all([
+      const [data, allPatients, handoverRows, incomingRows, acceptedRows] = await Promise.all([
         getAllRecords(),
         getAllPatients(),
         getAllHandoverRecords(),
+        getHospitalIncomingEncounters(),
         getHospitalRecords(),
       ]);
       setRecords(data);
       setPatients(allPatients);
       setHandovers(handoverRows);
+      setIncomingEncounters(incomingRows);
       setHospitalRecords(acceptedRows);
     } catch (e) {
       console.warn('Failed to fetch records in ED board:', e);
@@ -316,9 +330,18 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
       refreshRecords();
     });
 
+    const radioTransport = new BroadcastChannelRadioTransport();
+    const unsubRadio = radioTransport.receiveMessage((alert) => {
+      void receiveSimulatedRadioAlertInED(alert).then(() => {
+        playAlertSound();
+        void refreshRecords();
+      });
+    });
+
     return () => {
       unsubscribe();
       unsubHandover();
+      unsubRadio();
     };
   }, []);
 
@@ -970,9 +993,247 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
           </div>
         )}
 
+        {/* INCOMING PATIENT ALERTS & PRE-ARRIVAL ENCOUNTERS (INTERNET / SIMULATED RADIO / QR) */}
+        <section
+          id="ed-incoming-encounters-section"
+          className="ed-panel rounded-3xl p-4 sm:p-7 space-y-4 select-text border border-cyan-500/25 print:hidden"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] pb-3.5">
+            <div>
+              <h3 className="font-display text-sm sm:text-base font-bold text-white tracking-wide uppercase flex items-center gap-2">
+                <Radio className="w-4 h-4 text-cyan-400" />
+                <span>A &amp; B. Incoming Patient Alerts &amp; Full Records Received</span>
+              </h3>
+              <p className="text-xs text-slate-400">
+                Real-time pre-arrival tracking across Internet, Simulated Radio, and Encrypted QR channels.
+              </p>
+            </div>
+            <span className="text-xs bg-cyan-500/15 text-cyan-300 font-bold tabular-nums px-2.5 py-0.5 rounded-full border border-cyan-500/30">
+              {incomingEncounters.length} Encounter{incomingEncounters.length === 1 ? '' : 's'}
+            </span>
+          </div>
+
+          {incomingEncounters.length === 0 ? (
+            <div className="py-6 text-center text-xs text-slate-400">
+              No pre-arrival alerts or three-channel handovers received yet.
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs text-slate-200">
+                <thead className="bg-white/[0.03] text-[10px] uppercase tracking-wider text-slate-400 border-b border-white/[0.08]">
+                  <tr>
+                    <th className="py-2.5 px-3">Patient Ref</th>
+                    <th className="py-2.5 px-3">Encounter ID</th>
+                    <th className="py-2.5 px-3">Priority / ETA</th>
+                    <th className="py-2.5 px-3">Vitals</th>
+                    <th className="py-2.5 px-3">Channel</th>
+                    <th className="py-2.5 px-3">Status</th>
+                    <th className="py-2.5 px-3 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-white/[0.06]">
+                  {incomingEncounters.map((enc) => (
+                    <tr key={enc.encounterId} className="hover:bg-white/[0.02]">
+                      <td className="py-2.5 px-3 font-mono font-bold text-white">
+                        {enc.patientRef}
+                      </td>
+                      <td className="py-2.5 px-3 font-mono text-teal-300">
+                        {enc.encounterId}
+                      </td>
+                      <td className="py-2.5 px-3">
+                        <span
+                          className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                            enc.priority === 'CRITICAL'
+                              ? 'bg-rose-500/20 text-rose-300 border-rose-500/40'
+                              : enc.priority === 'URGENT'
+                              ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                              : 'bg-sky-500/20 text-sky-300 border-sky-500/40'
+                          }`}
+                        >
+                          {enc.priority}
+                        </span>
+                        {enc.eta && (
+                          <span className="ml-1.5 text-[11px] text-slate-400">
+                            ETA {enc.eta}
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3 font-mono text-[11px] text-slate-300">
+                        {enc.essentialVitals
+                          ? [
+                              enc.essentialVitals.bp ? `BP ${enc.essentialVitals.bp}` : '',
+                              enc.essentialVitals.hr !== undefined
+                                ? `HR ${enc.essentialVitals.hr}`
+                                : '',
+                              enc.essentialVitals.o2 !== undefined
+                                ? `O2 ${enc.essentialVitals.o2}%`
+                                : '',
+                              enc.essentialVitals.gcs !== undefined
+                                ? `GCS ${enc.essentialVitals.gcs}`
+                                : '',
+                            ]
+                              .filter(Boolean)
+                              .join(' · ') || '—'
+                          : '—'}
+                      </td>
+                      <td className="py-2.5 px-3">
+                        <span className="uppercase text-[10px] font-bold px-2 py-0.5 rounded bg-white/[0.06] text-slate-200 border border-white/[0.1]">
+                          {enc.receivedThrough === 'radio'
+                            ? 'Simulated Radio'
+                            : enc.receivedThrough === 'internet'
+                            ? 'Internet'
+                            : 'Encrypted QR'}
+                        </span>
+                        <div className="text-[10px] text-slate-500 mt-0.5 font-mono">
+                          {new Date(enc.receivedAt).toLocaleTimeString()}
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-3 space-y-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-teal-500/15 text-teal-200 border border-teal-500/30">
+                            {enc.reconciled
+                              ? 'Reconciled'
+                              : enc.hospitalAccepted
+                              ? 'Accepted'
+                              : enc.fullRecordReceived || enc.fullRecordHandover
+                              ? 'Full Record Received'
+                              : enc.alertAcknowledged || enc.acknowledgedAt
+                              ? 'Alert Acknowledged'
+                              : enc.status}
+                          </span>
+                        </div>
+                        <div className="text-[10px] text-slate-300 space-y-0.5">
+                          <div>
+                            Alert: {enc.alertReceived ? 'Received' : 'Pending'} · Full Record:{' '}
+                            {enc.fullRecordReceived || enc.fullRecordHandover
+                              ? 'Received'
+                              : 'Pending'}
+                          </div>
+                          <div>
+                            Hospital ACK:{' '}
+                            {enc.reconciled
+                              ? 'Reconciled'
+                              : enc.hospitalAccepted
+                              ? 'Accepted'
+                              : enc.alertAcknowledged || enc.acknowledgedAt
+                              ? 'Acknowledged'
+                              : 'Pending'}
+                          </div>
+                          {!enc.fullRecordHandover && enc.receivedThrough === 'radio' && (
+                            <div className="text-amber-300 font-semibold">
+                              Incoming patient alert received — complete clinical record pending.
+                            </div>
+                          )}
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-3 text-right space-x-1.5">
+                        {!enc.acknowledgedAt && (
+                          <button
+                            id={`btn-ack-incoming-${enc.encounterId}`}
+                            type="button"
+                            onClick={async () => {
+                              const actorLabel = `${DEFAULT_ED_ACTOR.displayName} · Trauma Bay 1`;
+                              if (enc.channelsUsed.includes('internet')) {
+                                await acknowledgeInternetHandover(enc.encounterId, actorLabel);
+                              }
+                              if (enc.channelsUsed.includes('radio')) {
+                                await acknowledgeRadioAlertInED(enc.encounterId, actorLabel);
+                              }
+                              await acknowledgeIncomingEncounterInED(enc.encounterId, actorLabel);
+                              await refreshRecords();
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-400/40 text-[11px] font-bold"
+                          >
+                            Acknowledge Alert
+                          </button>
+                        )}
+                        {enc.fullRecordHandover && (
+                          <button
+                            id={`btn-review-incoming-${enc.encounterId}`}
+                            type="button"
+                            onClick={() => setSelectedIncomingDoc(enc)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-teal-500/20 hover:bg-teal-500/30 text-teal-200 border border-teal-400/40 text-[11px] font-bold"
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                            <span>Review &amp; Accept</span>
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+
+        {/* Modal to Review & Accept Incoming Full Record Handover */}
+        {selectedIncomingDoc && selectedIncomingDoc.fullRecordHandover && (
+          <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-start justify-center p-3 sm:p-6 overflow-y-auto print:static print:bg-white print:p-0">
+            <div className="w-full max-w-4xl bg-[#0B1120] border border-white/[0.14] rounded-2xl p-4 sm:p-5 space-y-3 my-4 print:border-0 print:p-0 print:bg-white">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.1] pb-2.5 print:hidden">
+                <div className="text-xs font-semibold text-slate-300">
+                  Pre-Arrival Handover ·{' '}
+                  <span className="font-mono text-white">{selectedIncomingDoc.patientId}</span> (
+                  {selectedIncomingDoc.encounterId})
+                </div>
+                <div className="flex items-center gap-2">
+                  {selectedIncomingDoc.status !== 'RECONCILED' && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const actorLabel = `${DEFAULT_ED_ACTOR.displayName} · Trauma Bay 1`;
+                        const accepted = await acceptAndSaveHospitalRecord(
+                          selectedIncomingDoc.fullRecordHandover!,
+                          actorLabel
+                        );
+                        await acknowledgeInternetHandover(
+                          selectedIncomingDoc.encounterId,
+                          actorLabel
+                        );
+                        await upsertHospitalIncomingEncounter({
+                          encounterId: selectedIncomingDoc.encounterId,
+                          patientId: accepted.patientId,
+                          receivedThrough: selectedIncomingDoc.receivedThrough,
+                          status: 'RECONCILED',
+                          fullRecordHandover: accepted,
+                          auditEvent: 'ED_RECONCILED',
+                          auditDetail: `Accepted & reconciled by ${actorLabel}`,
+                        });
+                        setSelectedIncomingDoc(null);
+                        await refreshRecords();
+                      }}
+                      className="px-3.5 py-1.5 rounded-lg bg-gradient-to-r from-emerald-400 to-teal-400 text-slate-950 text-xs font-black uppercase"
+                    >
+                      Accept &amp; Reconcile
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setSelectedIncomingDoc(null)}
+                    className="p-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-slate-300"
+                    aria-label="Close incoming record viewer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+              <HandoverDocumentView
+                printableId="ed-scanned-patient-record"
+                handover={selectedIncomingDoc.fullRecordHandover}
+                hospitalName={
+                  selectedIncomingDoc.fullRecordHandover.clinicalProfile.paramedicDetails
+                    .hospitalDestination
+                }
+              />
+            </div>
+          </div>
+        )}
+
         {/* DEDICATED SECTION: SCAN PATIENT QR (ED VIEW — SCAN ONLY) */}
         <EDQRScannerPanel
           actor={DEFAULT_ED_ACTOR}
+          onScannedIntoHub={() => void refreshRecords()}
           onReconcileScannedHandover={handleReconcileScannedHandover}
         />
 
@@ -1081,7 +1342,7 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
             <div>
               <h3 className="font-display text-sm sm:text-base font-bold text-white tracking-wide uppercase flex items-center gap-2">
                 <Archive className="w-4 h-4 text-emerald-400" />
-                <span>Hospital Accepted Records (Permanent Archive)</span>
+                <span>F. Previously Accepted Patients (Permanent ED Archive)</span>
               </h3>
               <p className="text-xs text-slate-400">
                 Retained indefinitely in local browser storage across refreshes and paramedic shift closures.

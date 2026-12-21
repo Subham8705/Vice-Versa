@@ -1,19 +1,23 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { ChevronDown, ChevronUp, Plus, Clock, LogOut, AlertTriangle, RefreshCw } from 'lucide-react';
+import { Plus, Clock, LogOut, AlertTriangle, RefreshCw } from 'lucide-react';
 import { Header } from './components/Header';
 import { Navigation, type TabType } from './components/Navigation';
 import { CaptureTab } from './components/CaptureTab';
-import { PatientClinicalInfoTab } from './components/PatientClinicalInfoTab';
+import {
+  ParamedicPatientInfoSection,
+  ParamedicVitalsSection,
+} from './components/ParamedicPatientSections';
 import { RunSheetTab } from './components/RunSheetTab';
 import { HospitalDashboard } from './components/HospitalDashboard';
 import { ScannedHandoverPage } from './components/ScannedHandoverPage';
+import { ThreeChannelTransferPanel } from './components/ThreeChannelTransferPanel';
+import { restoreInternetAndSync } from './lib/handoverManager';
 import type {
   ConfirmedRecord,
   ViewMode,
   AmbulanceTelemetryEvent,
   ParamedicShift,
   PatientEncounter,
-  UnifiedClinicalHandoverRecord,
 } from './lib/types';
 import {
   createEncounterForPatient,
@@ -52,8 +56,6 @@ export function App() {
   );
   const [viewMode, setViewMode] = useState<ViewMode>('paramedic');
   const [activeTab, setActiveTab] = useState<TabType>('capture');
-  const [showClinicalSection, setShowClinicalSection] = useState(true);
-  const [showRunSheetSection, setShowRunSheetSection] = useState(true);
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [sidebarToast, setSidebarToast] = useState<string | null>(null);
   const [patients, setPatients] = useState<PatientEncounter[]>([]);
@@ -125,6 +127,21 @@ export function App() {
     });
 
     return () => unsub();
+  }, [loadRecords]);
+
+  // Listen to browser online event to automatically upload queued Internet handovers
+  useEffect(() => {
+    const handleOnline = () => {
+      void restoreInternetAndSync({ force: true }).then((count) => {
+        if (count > 0) {
+          setSidebarToast(`Internet restored — synced ${count} queued handover(s)`);
+          setTimeout(() => setSidebarToast(null), 3000);
+          void loadRecords(activePatientIdRef.current);
+        }
+      });
+    };
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
   }, [loadRecords]);
 
   // Listen to hash / popstate changes so scanned QR URLs open the Handover Record directly
@@ -229,11 +246,9 @@ export function App() {
 
   const scrollToWorkspaceSection = (tab: TabType) => {
     setActiveTab(tab);
-    if (tab === 'clinical') setShowClinicalSection(true);
-    if (tab === 'runsheet') setShowRunSheetSection(true);
     const idMap: Record<TabType, string> = {
       capture: 'section-voice-capture',
-      clinical: 'section-patient-clinical-info',
+      clinical: 'section-patient-info',
       runsheet: 'section-verified-runsheet',
     };
     const el = typeof document !== 'undefined' ? document.getElementById(idMap[tab]) : null;
@@ -249,13 +264,6 @@ export function App() {
     if (typeof window !== 'undefined' && (window.location.hash.startsWith('#/handover') || window.location.hash.startsWith('#/emergency-record'))) {
       window.history.replaceState(null, '', window.location.pathname || '/');
     }
-  };
-
-  const handleHandoverSubmitted = (handover: UnifiedClinicalHandoverRecord) => {
-    void loadRecords(handover.patientId);
-    setHasUnreadAlert(true);
-    setSidebarToast(`Clinical handover ${handover.handoverId} submitted to ED`);
-    setTimeout(() => setSidebarToast(null), 3000);
   };
 
   const handleExportRunSheet = () => {
@@ -428,8 +436,8 @@ export function App() {
             </div>
           </div>
 
-          {/* Unified Top-to-Bottom Paramedic Workspace */}
-          <main className="flex-1 px-3 sm:px-6 lg:px-8 py-4 sm:py-6 w-full max-w-[1440px] mx-auto space-y-6 pb-24 md:pb-10">
+          {/* Unified Top-to-Bottom A–E Paramedic Workspace */}
+          <main className="flex-1 px-3 sm:px-6 lg:px-8 py-4 sm:py-5 w-full max-w-[1320px] mx-auto space-y-5 pb-24 md:pb-10">
             {isLoading ? (
               <div className="flex flex-col items-center justify-center py-24 text-slate-500">
                 <div className="w-8 h-8 border-2 border-teal-600 border-t-transparent rounded-full animate-spin mb-3" />
@@ -437,13 +445,20 @@ export function App() {
               </div>
             ) : (
               <>
-                {/* 1. Voice Capture, Clinical Extraction & Treatment Verification */}
+                {/* A. Patient Information */}
+                <section id="section-patient-info" className="scroll-mt-20">
+                  <ParamedicPatientInfoSection
+                    key={`pat-info-${activePatient?.id ?? 'none'}-${activePatient?.encounterId ?? 'none'}`}
+                    activePatient={activePatient}
+                    onProfileUpdated={() => loadRecords(activePatientId)}
+                  />
+                </section>
+
+                {/* B. Clinical Documentation (Voice, MedASR, Treatment Notes, AI Extraction) */}
                 <section id="section-voice-capture" className="scroll-mt-20 space-y-2">
-                  <div className="flex items-center justify-between px-1">
-                    <h2 className="text-xs sm:text-sm font-bold uppercase tracking-wider text-slate-700">
-                      1. Voice &amp; Treatment Capture
-                    </h2>
-                  </div>
+                  <h2 className="text-xs font-bold uppercase tracking-wider text-slate-600 px-1">
+                    B. Clinical Documentation (Voice &amp; AI Extraction)
+                  </h2>
                   <CaptureTab
                     key={`capture-${activePatient?.id ?? 'none'}-${activePatient?.encounterId ?? 'none'}`}
                     activePatient={activePatient}
@@ -452,74 +467,46 @@ export function App() {
                     onNavigateToRunSheet={() => scrollToWorkspaceSection('runsheet')}
                     onNavigateToClinicalInfo={() => scrollToWorkspaceSection('clinical')}
                     recordCount={records.length}
+                    embeddedUnifiedMode={true}
                   />
                 </section>
 
-                {/* 2. Structured Patient Clinical Information & Handover QR */}
-                <section id="section-patient-clinical-info" className="scroll-mt-20 space-y-2">
-                  <button
-                    type="button"
-                    onClick={() => setShowClinicalSection((prev) => !prev)}
-                    className="w-full flex items-center justify-between bg-white border border-slate-200 rounded-xl px-4 py-2.5 text-left shadow-xs hover:bg-slate-50 transition-colors"
-                  >
-                    <div>
-                      <h2 className="text-xs sm:text-sm font-bold uppercase tracking-wider text-slate-800">
-                        2. Patient Clinical Information &amp; Handover QR
-                      </h2>
-                      <p className="text-[11px] text-slate-500">
-                        Demographics, incident details, vital signs, assessment, unified record review &amp; QR generation
-                      </p>
-                    </div>
-                    {showClinicalSection ? (
-                      <ChevronUp className="w-4 h-4 text-slate-500 shrink-0" />
-                    ) : (
-                      <ChevronDown className="w-4 h-4 text-slate-500 shrink-0" />
-                    )}
-                  </button>
-                  {showClinicalSection && (
-                    <PatientClinicalInfoTab
-                      key={`clinical-${activePatient?.id ?? 'none'}-${activePatient?.encounterId ?? 'none'}`}
-                      activePatient={activePatient}
-                      records={records}
-                      onGoToCapture={() => scrollToWorkspaceSection('capture')}
-                      onNavigateToHospital={() => handleSelectViewMode('hospital')}
-                      onHandoverSubmitted={handleHandoverSubmitted}
-                      onProfileUpdated={() => loadRecords(activePatientId)}
-                    />
-                  )}
+                {/* C. Vitals */}
+                <section id="section-vitals" className="scroll-mt-20">
+                  <ParamedicVitalsSection
+                    key={`vitals-${activePatient?.id ?? 'none'}-${activePatient?.encounterId ?? 'none'}`}
+                    activePatient={activePatient}
+                    onVitalsUpdated={() => loadRecords(activePatientId)}
+                  />
                 </section>
 
-                {/* 3. Verified Run-Sheet Timeline */}
+                {/* D. Verified Treatment */}
                 <section id="section-verified-runsheet" className="scroll-mt-20 space-y-2">
-                  <button
-                    type="button"
-                    onClick={() => setShowRunSheetSection((prev) => !prev)}
-                    className="w-full flex items-center justify-between bg-white border border-slate-200 rounded-xl px-4 py-2.5 text-left shadow-xs hover:bg-slate-50 transition-colors"
-                  >
-                    <div className="flex items-center gap-2.5">
-                      <h2 className="text-xs sm:text-sm font-bold uppercase tracking-wider text-slate-800">
-                        3. Verified Run-Sheet &amp; Timeline
-                      </h2>
-                      <span className="text-xs font-bold px-2 py-0.5 rounded-full bg-teal-50 text-teal-700 border border-teal-200">
-                        {records.length}
-                      </span>
-                    </div>
-                    {showRunSheetSection ? (
-                      <ChevronUp className="w-4 h-4 text-slate-500 shrink-0" />
-                    ) : (
-                      <ChevronDown className="w-4 h-4 text-slate-500 shrink-0" />
-                    )}
-                  </button>
-                  {showRunSheetSection && (
-                    <RunSheetTab
-                      key={`runsheet-${activePatient?.id ?? 'none'}-${activePatient?.encounterId ?? 'none'}`}
-                      activePatient={activePatient}
-                      records={records}
-                      onRefreshRecords={() => loadRecords(activePatientId)}
-                      onGoToCapture={() => scrollToWorkspaceSection('capture')}
-                      onGoToClinicalInfo={() => scrollToWorkspaceSection('clinical')}
-                    />
-                  )}
+                  <h2 className="text-xs font-bold uppercase tracking-wider text-slate-600 px-1">
+                    D. Verified Treatment ({records.length})
+                  </h2>
+                  <RunSheetTab
+                    key={`runsheet-${activePatient?.id ?? 'none'}-${activePatient?.encounterId ?? 'none'}`}
+                    activePatient={activePatient}
+                    records={records}
+                    onRefreshRecords={() => loadRecords(activePatientId)}
+                    onGoToCapture={() => scrollToWorkspaceSection('capture')}
+                    onGoToClinicalInfo={() => scrollToWorkspaceSection('clinical')}
+                  />
+                </section>
+
+                {/* E. Handover (Internet, Simulated Radio, Encrypted QR) */}
+                <section id="section-three-channel-transfer" className="scroll-mt-20 space-y-2">
+                  <h2 className="text-xs font-bold uppercase tracking-wider text-slate-600 px-1">
+                    E. Handover &amp; Transfer Status
+                  </h2>
+                  <ThreeChannelTransferPanel
+                    activePatient={activePatient}
+                    onHandoverDispatched={() => {
+                      setHasUnreadAlert(true);
+                      void loadRecords(activePatientId);
+                    }}
+                  />
                 </section>
               </>
             )}

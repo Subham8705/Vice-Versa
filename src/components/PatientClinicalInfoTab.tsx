@@ -48,6 +48,7 @@ import {
   revokePatientQRToken,
   type GeneratedQRResult,
 } from '../lib/qrHandover';
+import { markQrGeneratedForEncounter } from '../lib/handoverManager';
 import { PatientQRModal } from './PatientQRModal';
 
 interface PatientClinicalInfoTabProps {
@@ -287,6 +288,7 @@ export const PatientClinicalInfoTab: React.FC<PatientClinicalInfoTabProps> = ({
         },
         hospitalName: profile.paramedicDetails.hospitalDestination || DEFAULT_HOSPITAL_NAME,
       });
+      await markQrGeneratedForEncounter(handover);
       setActiveQRModal({ handover, qrResult });
     } catch (err) {
       setQrError(err instanceof Error ? err.message : 'Unable to generate Patient QR code.');

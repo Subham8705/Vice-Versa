@@ -212,15 +212,11 @@ export const HandoverDocumentView: React.FC<HandoverDocumentViewProps> = ({
     });
   }
 
-  // D. TREATMENT ADMINISTERED
+  // D & E. VERIFIED MEDICATIONS AND PROCEDURES
   const meds = handover.verifiedRecords.filter((r) => !r.isProcedure);
   const procs = handover.verifiedRecords.filter((r) => r.isProcedure);
-  const hasTreatmentSection =
-    meds.length > 0 ||
-    procs.length > 0 ||
-    Boolean(p.paramedicDetails.additionalHandoverNotes);
 
-  // E. HANDOVER INFORMATION
+  // F. HANDOVER AND ACCEPTANCE INFORMATION
   const sectionE: FieldEntry[] = [
     { label: 'Handover Date & Time', value: handoverDateTime },
     {
@@ -306,33 +302,30 @@ export const HandoverDocumentView: React.FC<HandoverDocumentViewProps> = ({
 
         <DocumentSectionTable title="B. Incident Details" fields={sectionB} />
 
-        <DocumentSectionTable title="C. Vital Signs and Assessment" fields={sectionC} />
+        <DocumentSectionTable title="C. Vitals and Clinical Assessment" fields={sectionC} />
 
-        {hasTreatmentSection && (
+        {(meds.length > 0 || Boolean(p.paramedicDetails.additionalHandoverNotes)) && (
           <section className="handover-form-section border border-slate-300 bg-white">
             <div className="bg-slate-100 px-3 py-1.5 border-b border-slate-300">
               <h4 className="text-[11px] font-bold uppercase tracking-wider text-slate-800">
-                D. Treatment Administered
+                D. Verified Medications and Treatments
               </h4>
             </div>
-            {(meds.length > 0 || procs.length > 0) && (
+            {meds.length > 0 && (
               <div className="overflow-x-auto">
-                <table className="w-full border-collapse text-xs">
+                <table className="w-full table-fixed border-collapse text-xs">
                   <thead>
                     <tr className="bg-slate-50 border-b border-slate-300 text-slate-700">
-                      <th className="px-2.5 py-1.5 text-left font-semibold border-r border-slate-200">
-                        Type
+                      <th className="w-[34%] px-2.5 py-1.5 text-left font-semibold border-r border-slate-200">
+                        Medication / Treatment
                       </th>
-                      <th className="px-2.5 py-1.5 text-left font-semibold border-r border-slate-200">
-                        Medication / Procedure
-                      </th>
-                      <th className="px-2.5 py-1.5 text-left font-semibold border-r border-slate-200">
+                      <th className="w-[22%] px-2.5 py-1.5 text-left font-semibold border-r border-slate-200">
                         Strength / Dose
                       </th>
-                      <th className="px-2.5 py-1.5 text-left font-semibold border-r border-slate-200">
+                      <th className="w-[22%] px-2.5 py-1.5 text-left font-semibold border-r border-slate-200">
                         Route
                       </th>
-                      <th className="px-2.5 py-1.5 text-left font-semibold">
+                      <th className="w-[22%] px-2.5 py-1.5 text-left font-semibold">
                         Time
                       </th>
                     </tr>
@@ -340,9 +333,6 @@ export const HandoverDocumentView: React.FC<HandoverDocumentViewProps> = ({
                   <tbody>
                     {meds.map((m) => (
                       <tr key={m.id} className="border-b border-slate-200 last:border-b-0">
-                        <td className="px-2.5 py-1.5 text-slate-600 font-semibold border-r border-slate-200">
-                          Medication
-                        </td>
                         <td className="px-2.5 py-1.5 text-slate-900 font-semibold border-r border-slate-200">
                           {m.drug}
                         </td>
@@ -359,25 +349,6 @@ export const HandoverDocumentView: React.FC<HandoverDocumentViewProps> = ({
                         </td>
                       </tr>
                     ))}
-                    {procs.map((pr) => (
-                      <tr key={pr.id} className="border-b border-slate-200 last:border-b-0">
-                        <td className="px-2.5 py-1.5 text-slate-600 font-semibold border-r border-slate-200">
-                          Procedure
-                        </td>
-                        <td className="px-2.5 py-1.5 text-slate-900 font-semibold border-r border-slate-200">
-                          {pr.procedureName || pr.drug}
-                        </td>
-                        <td className="px-2.5 py-1.5 text-slate-500 border-r border-slate-200">
-                          -
-                        </td>
-                        <td className="px-2.5 py-1.5 text-slate-500 border-r border-slate-200">
-                          -
-                        </td>
-                        <td className="px-2.5 py-1.5 text-slate-700 font-mono">
-                          {formatTimeHHMMSS(pr.administeredAt)}
-                        </td>
-                      </tr>
-                    ))}
                   </tbody>
                 </table>
               </div>
@@ -391,7 +362,49 @@ export const HandoverDocumentView: React.FC<HandoverDocumentViewProps> = ({
           </section>
         )}
 
-        <DocumentSectionTable title="E. Handover Information" fields={sectionE} />
+        {procs.length > 0 && (
+          <section className="handover-form-section border border-slate-300 bg-white">
+            <div className="bg-slate-100 px-3 py-1.5 border-b border-slate-300">
+              <h4 className="text-[11px] font-bold uppercase tracking-wider text-slate-800">
+                E. Procedures
+              </h4>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full table-fixed border-collapse text-xs">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-300 text-slate-700">
+                    <th className="w-[56%] px-2.5 py-1.5 text-left font-semibold border-r border-slate-200">
+                      Procedure Performed
+                    </th>
+                    <th className="w-[22%] px-2.5 py-1.5 text-left font-semibold border-r border-slate-200">
+                      Verification
+                    </th>
+                    <th className="w-[22%] px-2.5 py-1.5 text-left font-semibold">
+                      Time
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {procs.map((pr) => (
+                    <tr key={pr.id} className="border-b border-slate-200 last:border-b-0">
+                      <td className="px-2.5 py-1.5 text-slate-900 font-semibold border-r border-slate-200">
+                        {pr.procedureName || pr.drug}
+                      </td>
+                      <td className="px-2.5 py-1.5 text-slate-700 border-r border-slate-200">
+                        {pr.verifiedByParamedic ? 'Verified' : 'Recorded'}
+                      </td>
+                      <td className="px-2.5 py-1.5 text-slate-700 font-mono">
+                        {formatTimeHHMMSS(pr.administeredAt)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        )}
+
+        <DocumentSectionTable title="F. Handover and Acceptance Information" fields={sectionE} />
       </div>
     </div>
   );
