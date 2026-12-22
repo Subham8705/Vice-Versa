@@ -19,12 +19,8 @@ import {
   Radio,
   UserRound,
   HeartPulse,
-<<<<<<< HEAD
-} from "lucide-react";
-=======
   X,
-} from 'lucide-react';
->>>>>>> 8867beeadd7ed09ee5e9091c5a59a4a0ecc4c462
+} from "lucide-react";
 import type {
   AuthenticatedClinician,
   ConfirmedRecord,
@@ -63,14 +59,6 @@ import {
   getPatientClinicalProfile,
   reconcileEntry,
   reconcileHandoverRecord,
-<<<<<<< HEAD
-  savePatientClinicalProfile,
-  saveRecord,
-} from "../lib/db";
-import { sortRecordsByHLC } from "../lib/hlc";
-import { EDQRScannerPanel } from "./EDQRScannerPanel";
-import { receiveAndSyncPacket } from "../codebook/bridge";
-=======
   reconcileRecordGroup,
   upsertHospitalIncomingEncounter,
 } from '../lib/db';
@@ -91,7 +79,7 @@ import { EDQRScannerPanel } from './EDQRScannerPanel';
 import { DeviceAuthorizationNotice } from './DeviceAuthorizationNotice';
 import { AcousticHandoverPanel } from './AcousticHandoverPanel';
 import { LoraTelemetrySimulatorPanel } from './LoraTelemetrySimulatorPanel';
->>>>>>> 8867beeadd7ed09ee5e9091c5a59a4a0ecc4c462
+import { receiveAndSyncPacket } from '../codebook/bridge';
 
 interface HandoverExportMenuProps {
   id: string;
@@ -274,10 +262,6 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
   onAcknowledgeAlert,
   authenticatedUser,
 }) => {
-<<<<<<< HEAD
-  const [currentAlert, setCurrentAlert] =
-    useState<AmbulanceTelemetryEvent | null>(initialAlert || null);
-=======
   const edActor: AuthenticatedClinician = authenticatedUser
     ? {
         userId: authenticatedUser.userId,
@@ -288,7 +272,6 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
       }
     : DEFAULT_ED_ACTOR;
   const [currentAlert, setCurrentAlert] = useState<AmbulanceTelemetryEvent | null>(initialAlert || null);
->>>>>>> 8867beeadd7ed09ee5e9091c5a59a4a0ecc4c462
   const [isFlashing, setIsFlashing] = useState<boolean>(Boolean(initialAlert));
   const [soundEnabled, setSoundEnabled] = useState(false);
   const [showSampleMenu, setShowSampleMenu] = useState(false);
@@ -297,15 +280,6 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
   const [showDetails, setShowDetails] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [currentTime, setCurrentTime] = useState(() => new Date());
-<<<<<<< HEAD
-  const [selectedRecordForDetail, setSelectedRecordForDetail] =
-    useState<ConfirmedRecord | null>(null);
-  const [handovers, setHandovers] = useState<UnifiedClinicalHandoverRecord[]>(
-    [],
-  );
-  const [alertClinicalProfile, setAlertClinicalProfile] =
-    useState<PatientClinicalProfile | null>(null);
-=======
   const [selectedGroupKey, setSelectedGroupKey] = useState<string | null>(null);
   const [handovers, setHandovers] = useState<UnifiedClinicalHandoverRecord[]>([]);
   const [incomingEncounters, setIncomingEncounters] = useState<HospitalIncomingEncounter[]>([]);
@@ -314,7 +288,6 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
   const [selectedHospitalDoc, setSelectedHospitalDoc] = useState<HospitalAcceptedRecord | null>(null);
   const [selectedIncomingDoc, setSelectedIncomingDoc] = useState<HospitalIncomingEncounter | null>(null);
   const [alertClinicalProfile, setAlertClinicalProfile] = useState<PatientClinicalProfile | null>(null);
->>>>>>> 8867beeadd7ed09ee5e9091c5a59a4a0ecc4c462
 
   const audioContextRef = useRef<AudioContext | null>(null);
   const soundEnabledRef = useRef(soundEnabled);
@@ -463,46 +436,23 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
     ? [activeAlertRecord]
     : [];
 
-<<<<<<< HEAD
-  const exportableRecords: ConfirmedRecord[] = activeAlertRecord
-    ? records.some(
-        (r) =>
-          r.id === activeAlertRecord.id ||
-          (activeAlertRecord.eventId &&
-            r.eventId === activeAlertRecord.eventId),
-=======
   const groupedLogs = groupRecordsByBatch(records);
 
   const missingAlertRecords = activeAlertRecords.filter(
     (ar) =>
       !records.some(
         (r) => r.id === ar.id || (ar.eventId && r.eventId === ar.eventId)
->>>>>>> 8867beeadd7ed09ee5e9091c5a59a4a0ecc4c462
       )
   );
   const exportableRecords: ConfirmedRecord[] =
     missingAlertRecords.length > 0 ? [...missingAlertRecords, ...records] : records;
 
   const handleAcceptAndReconcile = async () => {
-<<<<<<< HEAD
-    if (!currentAlert || !activeAlertRecord) return;
-    const nowIso = new Date().toISOString();
-    const isHandoverOnlyAlert =
-      activeAlertRecord.id.startsWith("handover-alert-");
-    const candidateRecord: ConfirmedRecord = {
-      ...activeAlertRecord,
-      edReconciled: true,
-      isReconciled: true,
-      reconciledAt: activeAlertRecord.reconciledAt || nowIso,
-      syncStatus: "SYNCED",
-    };
-=======
     if (!currentAlert || activeAlertRecords.length === 0) return;
     const actorLabel = `${DEFAULT_ED_ACTOR.displayName} · Trauma Bay 1`;
     const isHandoverOnlyAlert =
       activeAlertRecords.length === 1 &&
       activeAlertRecords[0].id.startsWith('handover-alert-');
->>>>>>> 8867beeadd7ed09ee5e9091c5a59a4a0ecc4c462
 
     acknowledgeEvent(currentAlert.id);
     setCurrentAlert(null);
@@ -511,25 +461,6 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
 
     let updatedGroup: ConfirmedRecord[] = [];
     try {
-<<<<<<< HEAD
-      if (!isHandoverOnlyAlert) {
-        const reconciled = await reconcileEntry(candidateRecord);
-        savedRecord = reconciled || (await saveRecord(candidateRecord, false));
-      }
-      if (currentAlert.handoverRecord) {
-        await reconcileHandoverRecord(
-          currentAlert.handoverRecord.handoverId,
-          `${DEFAULT_ED_ACTOR.displayName} · Trauma Bay 1`,
-        );
-      } else if (activeAlertRecord.patientId) {
-        await ensureReconciledHandoverForPatient(
-          activeAlertRecord.patientId,
-          `${DEFAULT_ED_ACTOR.displayName} · Trauma Bay 1`,
-        );
-      }
-    } catch (e) {
-      console.warn("Failed saving reconciled record:", e);
-=======
       if (isHandoverOnlyAlert) {
         if (currentAlert.handoverRecord) {
           await acceptAndSaveHospitalRecord(currentAlert.handoverRecord, actorLabel);
@@ -539,27 +470,10 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
       }
     } catch (e) {
       console.warn('Failed saving reconciled batch group:', e);
->>>>>>> 8867beeadd7ed09ee5e9091c5a59a4a0ecc4c462
     }
 
     if (!isHandoverOnlyAlert && updatedGroup.length > 0) {
       setRecords((prev) => {
-<<<<<<< HEAD
-        const exists = prev.some(
-          (r) =>
-            r.id === savedRecord.id ||
-            (savedRecord.eventId && r.eventId === savedRecord.eventId),
-        );
-        const next = exists
-          ? prev.map((r) =>
-              r.id === savedRecord.id ||
-              (savedRecord.eventId && r.eventId === savedRecord.eventId)
-                ? savedRecord
-                : r,
-            )
-          : [savedRecord, ...prev];
-        return sortRecordsByHLC(next, "desc");
-=======
         const nextMap = new Map<string, ConfirmedRecord>();
         for (const r of prev) {
           nextMap.set(r.eventId || r.id, r);
@@ -568,7 +482,6 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
           nextMap.set(saved.eventId || saved.id, saved);
         }
         return sortRecordsByHLC(Array.from(nextMap.values()), 'desc');
->>>>>>> 8867beeadd7ed09ee5e9091c5a59a4a0ecc4c462
       });
     }
 
@@ -577,20 +490,6 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
 
   const handleReconcileLogGroup = async (group: GroupedLogEntry) => {
     try {
-<<<<<<< HEAD
-      await reconcileEntry(rec);
-      if (rec.patientId) {
-        await ensureReconciledHandoverForPatient(
-          rec.patientId,
-          `${DEFAULT_ED_ACTOR.displayName} · Trauma Bay 1`,
-        );
-      }
-      if (
-        currentAlert?.record &&
-        (currentAlert.record.id === rec.id ||
-          (rec.eventId && currentAlert.record.eventId === rec.eventId))
-      ) {
-=======
       await reconcileRecordGroup(
         group.items,
         `${DEFAULT_ED_ACTOR.displayName} · Trauma Bay 1`
@@ -605,7 +504,6 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
             ))
       );
       if (alertMatchesGroup && currentAlert) {
->>>>>>> 8867beeadd7ed09ee5e9091c5a59a4a0ecc4c462
         acknowledgeEvent(currentAlert.id);
         setCurrentAlert(null);
         setIsFlashing(false);
@@ -613,11 +511,7 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
       }
       await refreshRecords();
     } catch (e) {
-<<<<<<< HEAD
-      console.warn("Failed reconciling entry:", e);
-=======
       console.warn('Failed reconciling treatment batch:', e);
->>>>>>> 8867beeadd7ed09ee5e9091c5a59a4a0ecc4c462
     }
   };
 
@@ -625,19 +519,8 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
     scannedHandover: UnifiedClinicalHandoverRecord,
   ): Promise<UnifiedClinicalHandoverRecord | null> => {
     const actorLabel = `${DEFAULT_ED_ACTOR.displayName} · Trauma Bay 1`;
-<<<<<<< HEAD
-    const existingReconciled = await reconcileHandoverRecord(
-      scannedHandover.handoverId,
-      actorLabel,
-    );
-    if (existingReconciled) {
-      await refreshRecords();
-      return existingReconciled;
-    }
-=======
     const accepted = await acceptAndSaveHospitalRecord(scannedHandover, actorLabel);
     await reconcileHandoverRecord(scannedHandover.handoverId, actorLabel).catch(() => undefined);
->>>>>>> 8867beeadd7ed09ee5e9091c5a59a4a0ecc4c462
 
     for (const rec of scannedHandover.verifiedRecords) {
       await reconcileEntry({
@@ -645,19 +528,9 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
         edReconciled: true,
         isReconciled: true,
         reconciledAt: new Date().toISOString(),
-<<<<<<< HEAD
-        syncStatus: "SYNCED",
-      });
-    }
-    const createdOrReconciled = await ensureReconciledHandoverForPatient(
-      scannedHandover.patientId,
-      actorLabel,
-    );
-=======
         syncStatus: 'SYNCED',
       }).catch(() => undefined);
     }
->>>>>>> 8867beeadd7ed09ee5e9091c5a59a4a0ecc4c462
     await refreshRecords();
     return accepted;
   };
@@ -967,76 +840,6 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                 </div>
               </div>
 
-<<<<<<< HEAD
-              {/* 3 Clinical Readout Cards */}
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5 sm:gap-4 select-text">
-                {activeAlertRecord.isProcedure ? (
-                  <>
-                    <div className="bg-cyan-500/[0.08] border border-cyan-400/40 rounded-2xl p-4 sm:p-5 select-text">
-                      <span className="text-[11px] font-bold text-cyan-300 uppercase tracking-wider block mb-1.5">
-                        Intervention Performed
-                      </span>
-                      <div className="font-display text-xl sm:text-2xl font-extrabold text-cyan-100 tracking-tight select-text">
-                        {formatInterventionDisplay(activeAlertRecord)}
-                      </div>
-                      <div className="text-xs text-cyan-300/80 mt-1">
-                        Prehospital emergency intervention
-                      </div>
-                    </div>
-
-                    <div className="bg-emerald-500/[0.08] border border-emerald-400/40 rounded-2xl p-4 sm:p-5 select-text">
-                      <span className="text-[11px] font-bold text-emerald-300 uppercase tracking-wider block mb-1.5">
-                        Status
-                      </span>
-                      <div className="font-display text-xl sm:text-2xl font-extrabold text-emerald-200 tracking-tight select-text">
-                        Active Resuscitation
-                      </div>
-                      <div className="text-xs text-emerald-300/80 mt-1">
-                        In progress prior to ED arrival
-                      </div>
-                    </div>
-
-                    <div className="bg-violet-500/[0.08] border border-violet-400/40 rounded-2xl p-4 sm:p-5 select-text">
-                      <span className="text-[11px] font-bold text-violet-300 uppercase tracking-wider block mb-1.5">
-                        Clinical Indication
-                      </span>
-                      <div className="font-display text-xl sm:text-2xl font-extrabold text-violet-100 capitalize select-text">
-                        {activeAlertRecord.reason || "Cardiac Arrest"}
-                      </div>
-                      <div className="text-xs text-violet-300/80 mt-1">
-                        Priority resuscitation bay prep
-                      </div>
-                    </div>
-                  </>
-                ) : (
-                  <>
-                    <div className="bg-teal-500/[0.08] border border-teal-400/40 rounded-2xl p-4 sm:p-5 select-text">
-                      <span className="text-[11px] font-bold text-teal-300 uppercase tracking-wider block mb-1.5">
-                        Medication Administered
-                      </span>
-                      <div className="font-display text-2xl sm:text-3xl font-extrabold text-teal-100 tracking-tight select-text">
-                        {formatInterventionDisplay(activeAlertRecord)}
-                      </div>
-                      <div className="text-xs text-teal-300/80 mt-1">
-                        Verified by responding crew
-                      </div>
-                    </div>
-
-                    <div className="bg-sky-500/[0.08] border border-sky-400/40 rounded-2xl p-4 sm:p-5 select-text">
-                      <span className="text-[11px] font-bold text-sky-300 uppercase tracking-wider block mb-1.5">
-                        Dose Given
-                      </span>
-                      <div className="font-display text-2xl sm:text-3xl font-extrabold text-sky-100 font-mono tabular-nums tracking-tight select-text">
-                        {activeAlertRecord.unit === "N/A" ? (
-                          <span className="font-sans text-xl text-sky-200">
-                            Standard
-                          </span>
-                        ) : (
-                          <>
-                            {activeAlertRecord.dose}{" "}
-                            <span className="text-lg text-sky-300 font-sans font-bold select-text">
-                              {activeAlertRecord.unit}
-=======
               {/* Clinical Readout: Preserve 3-Card Layout for Single Item or Render Batch Interventions */}
               {activeAlertRecords.length > 1 ? (
                 <div className="space-y-2.5 select-text">
@@ -1067,7 +870,6 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                           {itemRec.isProcedure ? (
                             <span className="font-bold bg-cyan-500/15 text-cyan-200 border border-cyan-500/30 px-2.5 py-0.5 rounded-full">
                               Procedure
->>>>>>> 8867beeadd7ed09ee5e9091c5a59a4a0ecc4c462
                             </span>
                           ) : (
                             itemRec.unit !== 'N/A' && (
@@ -1112,22 +914,6 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                         </div>
                       </div>
 
-<<<<<<< HEAD
-                    <div className="bg-violet-500/[0.08] border border-violet-400/40 rounded-2xl p-4 sm:p-5 select-text">
-                      <span className="text-[11px] font-bold text-violet-300 uppercase tracking-wider block mb-1.5">
-                        Route & Indication
-                      </span>
-                      <div className="font-display text-2xl sm:text-3xl font-extrabold text-violet-100 capitalize select-text">
-                        {activeAlertRecord.route === "N/A"
-                          ? "Not Injected"
-                          : activeAlertRecord.route}
-                      </div>
-                      <div className="text-xs text-violet-200/90 mt-1 capitalize select-text">
-                        For:{" "}
-                        <strong className="text-white select-text">
-                          {activeAlertRecord.reason}
-                        </strong>
-=======
                       <div className="bg-emerald-500/[0.08] border border-emerald-400/40 rounded-2xl p-4 sm:p-5 select-text">
                         <span className="text-[11px] font-bold text-emerald-300 uppercase tracking-wider block mb-1.5">
                           Status
@@ -1150,7 +936,6 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                         <div className="text-xs text-violet-300/80 mt-1">
                           Priority resuscitation bay prep
                         </div>
->>>>>>> 8867beeadd7ed09ee5e9091c5a59a4a0ecc4c462
                       </div>
                     </>
                   ) : (
@@ -1364,36 +1149,6 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                         MEDIC-04 · ALS Rescue
                       </span>
                     </div>
-<<<<<<< HEAD
-                    <div>
-                      <span className="text-slate-500 block text-[11px]">
-                        Administration Time
-                      </span>
-                      <span className="font-semibold text-slate-100 tabular-nums">
-                        {new Date(
-                          activeAlertRecord.administeredAt,
-                        ).toLocaleString()}
-                      </span>
-                    </div>
-                    <div>
-                      <span className="text-slate-500 block text-[11px]">
-                        Treatment
-                      </span>
-                      <span className="font-semibold text-teal-300">
-                        {activeAlertRecord.isProcedure
-                          ? formatInterventionDisplay(activeAlertRecord)
-                          : `${formatInterventionDisplay(activeAlertRecord)}${activeAlertRecord.unit !== "N/A" ? ` · ${activeAlertRecord.dose} ${activeAlertRecord.unit}` : ""}${activeAlertRecord.route !== "N/A" ? ` (${activeAlertRecord.route})` : ""}`}
-                      </span>
-                    </div>
-                    <div>
-                      <span className="text-slate-500 block text-[11px]">
-                        Indication
-                      </span>
-                      <span className="font-semibold capitalize text-slate-100">
-                        {activeAlertRecord.reason}
-                      </span>
-                    </div>
-=======
                     {activeAlertRecords.length > 1 ? (
                       <div className="sm:col-span-2 space-y-1.5 pt-1 border-t border-white/[0.06]">
                         <span className="text-slate-500 block text-[11px]">
@@ -1434,7 +1189,6 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                         </div>
                       </>
                     )}
->>>>>>> 8867beeadd7ed09ee5e9091c5a59a4a0ecc4c462
                   </div>
                 )}
               </div>
@@ -1886,15 +1640,9 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                           id={`btn-reconcile-handover-${h.handoverId}`}
                           type="button"
                           onClick={async () => {
-<<<<<<< HEAD
-                            await reconcileHandoverRecord(
-                              h.handoverId,
-                              `${DEFAULT_ED_ACTOR.displayName} · Trauma Bay 1`,
-=======
                             await acceptAndSaveHospitalRecord(
                               h,
                               `${DEFAULT_ED_ACTOR.displayName} · Trauma Bay 1`
->>>>>>> 8867beeadd7ed09ee5e9091c5a59a4a0ecc4c462
                             );
                             await refreshRecords();
                           }}
@@ -2150,31 +1898,6 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                               <span className="text-xs text-slate-400 capitalize select-text">
                                 For <strong className="text-slate-200 select-text">{primary.reason}</strong>
                               </span>
-<<<<<<< HEAD
-                            ) : (
-                              <>
-                                {rec.unit !== "N/A" && (
-                                  <span className="text-xs font-bold tabular-nums bg-sky-500/15 text-sky-300 border border-sky-500/30 px-2 py-0.5 rounded-full select-text">
-                                    {rec.dose} {rec.unit}
-                                  </span>
-                                )}
-                                {rec.route && rec.route !== "N/A" && (
-                                  <span className="text-xs font-semibold bg-violet-500/15 text-violet-300 border border-violet-500/30 px-2 py-0.5 rounded-full uppercase select-text">
-                                    {rec.route}
-                                  </span>
-                                )}
-                              </>
-                            )}
-                            <span className="text-xs text-slate-400 capitalize select-text">
-                              For{" "}
-                              <strong className="text-slate-200 select-text">
-                                {rec.reason}
-                              </strong>
-                            </span>
-                          </div>
-                          <p className="text-xs text-slate-400 italic mt-1 font-sans line-clamp-1 select-text">
-                            "{rec.rawText}"
-=======
                             </div>
                           ) : (
                             <div className="space-y-1.5 select-text">
@@ -2231,7 +1954,6 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
 
                           <p className="text-xs text-slate-400 italic mt-1.5 font-sans line-clamp-1 select-text">
                             "{primary.rawText}"
->>>>>>> 8867beeadd7ed09ee5e9091c5a59a4a0ecc4c462
                           </p>
                           {combinedDetails && (
                             <p className="text-xs text-teal-300/90 mt-1 line-clamp-1 select-text">
@@ -2263,11 +1985,7 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                         )}
                         <button
                           onClick={() =>
-<<<<<<< HEAD
-                            setSelectedRecordForDetail(isSelected ? null : rec)
-=======
                             setSelectedGroupKey(isSelected ? null : group.groupKey)
->>>>>>> 8867beeadd7ed09ee5e9091c5a59a4a0ecc4c462
                           }
                           className="px-3 py-1 text-xs font-semibold text-slate-200 hover:text-white bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.1] rounded-xl transition-all min-h-[34px]"
                         >
@@ -2281,26 +1999,17 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                       <div className="mt-3.5 pt-3.5 border-t border-white/[0.08] text-xs space-y-2.5 select-text">
                         <div className="flex items-center justify-between text-slate-400 select-text">
                           <span className="font-semibold text-slate-300">
-<<<<<<< HEAD
-                            Handover Note Details
-=======
                             {group.items.length > 1
                               ? `Handover Note Details (${group.items.length} Interventions)`
                               : 'Handover Note Details'}
->>>>>>> 8867beeadd7ed09ee5e9091c5a59a4a0ecc4c462
                           </span>
                           <div className="flex items-center gap-3">
                             <button
                               onClick={() => handleCopySummary(group.items, group.groupKey)}
                               className="text-teal-300 hover:text-teal-200 hover:underline flex items-center gap-1 min-h-[28px]"
                             >
-<<<<<<< HEAD
-                              <Copy className="w-3 h-3" />{" "}
-                              {copiedId === rec.id ? "Copied!" : "Copy"}
-=======
                               <Copy className="w-3 h-3" />{' '}
                               {copiedId === group.groupKey ? 'Copied!' : 'Copy'}
->>>>>>> 8867beeadd7ed09ee5e9091c5a59a4a0ecc4c462
                             </button>
                             <HandoverExportMenu
                               compact
@@ -2310,33 +2019,6 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                             />
                           </div>
                         </div>
-<<<<<<< HEAD
-                        <div className="bg-[#04070D] p-3.5 rounded-xl border border-white/[0.07] grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-slate-300 select-text">
-                          <div>
-                            <span className="text-slate-500 block text-[11px]">
-                              Crew Note
-                            </span>
-                            <span className="italic text-slate-100 select-text">
-                              "{rec.rawText}"
-                            </span>
-                          </div>
-                          <div>
-                            <span className="text-slate-500 block text-[11px]">
-                              Time Administered
-                            </span>
-                            <span className="text-slate-100 font-mono tabular-nums select-text">
-                              {new Date(rec.administeredAt).toLocaleString()}
-                            </span>
-                          </div>
-                          {rec.additionalDetails && (
-                            <div className="sm:col-span-2 pt-1.5 border-t border-white/[0.06]">
-                              <span className="text-teal-400 block text-[11px]">
-                                Other Details / Patient Response
-                              </span>
-                              <span className="text-slate-100 select-text">
-                                {rec.additionalDetails}
-                              </span>
-=======
                         <div className="bg-[#04070D] p-3.5 rounded-xl border border-white/[0.07] space-y-2.5 text-slate-300 select-text">
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                             <div>
@@ -2399,16 +2081,6 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                                   </span>
                                 </div>
                               ))}
-                            </div>
-                          )}
-
-                          {combinedDetails && (
-                            <div className="pt-1.5 border-t border-white/[0.06]">
-                              <span className="text-teal-400 block text-[11px]">
-                                Other Details / Patient Response
-                              </span>
-                              <span className="text-slate-100 select-text">{combinedDetails}</span>
->>>>>>> 8867beeadd7ed09ee5e9091c5a59a4a0ecc4c462
                             </div>
                           )}
                         </div>

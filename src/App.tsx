@@ -1,20 +1,3 @@
-<<<<<<< HEAD
-import { useState, useEffect, useCallback, useRef } from "react";
-import { Mic, UserRoundCheck, ClipboardList } from "lucide-react";
-import { Header } from "./components/Header";
-import { Navigation, type TabType } from "./components/Navigation";
-import { CaptureTab } from "./components/CaptureTab";
-import { PatientClinicalInfoTab } from "./components/PatientClinicalInfoTab";
-import { RunSheetTab } from "./components/RunSheetTab";
-import { HospitalDashboard } from "./components/HospitalDashboard";
-import { ScannedHandoverPage } from "./components/ScannedHandoverPage";
-import { ensureBrandDbSeeded } from "./codebook/brandDb";
-
-ensureBrandDbSeeded().catch((err) => {
-  console.error("Failed to seed offline brand index:", err);
-});
-
-=======
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { Plus, Clock, LogOut, AlertTriangle, RefreshCw } from 'lucide-react';
 import { Header } from './components/Header';
@@ -41,19 +24,13 @@ import {
   type AuthenticatedUser,
 } from './lib/authClient';
 import { restoreInternetAndSync } from './lib/handoverManager';
->>>>>>> 8867beeadd7ed09ee5e9091c5a59a4a0ecc4c462
 import type {
   ConfirmedRecord,
   ViewMode,
   AmbulanceTelemetryEvent,
   ParamedicShift,
   PatientEncounter,
-<<<<<<< HEAD
-  UnifiedClinicalHandoverRecord,
-} from "./lib/types";
-=======
 } from './lib/types';
->>>>>>> 8867beeadd7ed09ee5e9091c5a59a4a0ecc4c462
 import {
   createEncounterForPatient,
   createPatient,
@@ -65,16 +42,6 @@ import {
   getLatestHandoverForPatient,
   getPatientEntryCounts,
   setActivePatientId as persistActivePatientId,
-<<<<<<< HEAD
-} from "./lib/db";
-import { subscribeToHospitalFeed } from "./lib/hospitalFeed";
-import {
-  buildFHIRMedicationAdministration,
-  exportFHIRJson,
-  formatRunSheetSummary,
-} from "./lib/fhir";
-import { initNERPipeline } from "./lib/ner";
-=======
   startShift,
 } from './lib/db';
 import { subscribeToHospitalFeed } from './lib/hospitalFeed';
@@ -86,7 +53,11 @@ import {
 } from './lib/fhir';
 import { sortRecordsByHLC } from './lib/hlc';
 import { initNERPipeline } from './lib/ner';
->>>>>>> 8867beeadd7ed09ee5e9091c5a59a4a0ecc4c462
+import { ensureBrandDbSeeded } from './codebook/brandDb';
+
+ensureBrandDbSeeded().catch((err) => {
+  console.error('Failed to seed offline brand index:', err);
+});
 
 function parseScannedRouteFromLocation(): string {
   if (typeof window === "undefined") return "";
@@ -116,18 +87,11 @@ export function App() {
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [sidebarToast, setSidebarToast] = useState<string | null>(null);
   const [patients, setPatients] = useState<PatientEncounter[]>([]);
-<<<<<<< HEAD
-  const [activePatientId, setActivePatientId] = useState<string>("PAT-001");
-  const [patientEntryCounts, setPatientEntryCounts] = useState<
-    Record<string, number>
-  >({});
-=======
   const [activePatientId, setActivePatientId] = useState<string>('');
   const [activeShift, setActiveShift] = useState<ParamedicShift | null>(null);
   const [showEndShiftModal, setShowEndShiftModal] = useState(false);
   const [isEndingShift, setIsEndingShift] = useState(false);
   const [patientEntryCounts, setPatientEntryCounts] = useState<Record<string, number>>({});
->>>>>>> 8867beeadd7ed09ee5e9091c5a59a4a0ecc4c462
   const [records, setRecords] = useState<ConfirmedRecord[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [pendingPatientDraft, setPendingPatientDraft] =
@@ -324,13 +288,8 @@ export function App() {
 
   // Manage dark mode class on document.body for Hospital ED View (authenticated ED only)
   useEffect(() => {
-<<<<<<< HEAD
-    if (viewMode === "hospital") {
-      document.body.classList.add("ed-dark-mode");
-=======
     if (authUser?.role === 'ED') {
       document.body.classList.add('ed-dark-mode');
->>>>>>> 8867beeadd7ed09ee5e9091c5a59a4a0ecc4c462
       setHasUnreadAlert(false);
     } else {
       document.body.classList.remove("ed-dark-mode");
@@ -346,16 +305,6 @@ export function App() {
     const pid =
       batch.records[0]?.patientId || batch.handover?.patientId || activePatientIdRef.current;
     loadRecords(pid);
-<<<<<<< HEAD
-    const handoverRecord = await getLatestHandoverForPatient(pid);
-    const fhirJson =
-      sealedRecord.fhirResource ||
-      buildFHIRMedicationAdministration(sealedRecord);
-    const telemetryEvent: AmbulanceTelemetryEvent = {
-      id:
-        sealedRecord.eventId ||
-        `telemetry-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-=======
     const orderedBatch = sortRecordsByHLC(batch.records, 'asc');
     const primaryRecord = orderedBatch[0];
     if (!primaryRecord) return;
@@ -367,7 +316,6 @@ export function App() {
     const telemetryEvent: AmbulanceTelemetryEvent = {
       id: batch.captureGroupId,
       captureGroupId: batch.captureGroupId,
->>>>>>> 8867beeadd7ed09ee5e9091c5a59a4a0ecc4c462
       timestamp: Date.now(),
       record: primaryRecord,
       records: orderedBatch,
@@ -395,10 +343,6 @@ export function App() {
   const handleCreatePatient = async () => {
     setPendingPatientDraft(null);
     const newPatient = await createPatient();
-<<<<<<< HEAD
-    setActiveTab("capture");
-=======
->>>>>>> 8867beeadd7ed09ee5e9091c5a59a4a0ecc4c462
     await loadRecords(newPatient.id);
     setSidebarToast(`Created ${newPatient.id} (${newPatient.encounterId})`);
     setTimeout(() => setSidebarToast(null), 2600);
@@ -482,11 +426,6 @@ export function App() {
     }
   };
 
-<<<<<<< HEAD
-  const activePatient =
-    patients.find((p) => p.id === activePatientId) || patients[0] || null;
-  const isHospital = viewMode === "hospital";
-=======
   const handleLogout = async () => {
     await signOutSession();
     setAuthUser(null);
@@ -527,7 +466,6 @@ export function App() {
       />
     );
   }
->>>>>>> 8867beeadd7ed09ee5e9091c5a59a4a0ecc4c462
 
   if (scannedQrRoute) {
     if (authUser.role !== 'ED') {
@@ -604,10 +542,7 @@ export function App() {
         /* HOSPITAL ED CLINICAL MONITOR VIEW */
         <main className="flex-1 w-full">
           <HospitalDashboard
-<<<<<<< HEAD
             onSwitchToParamedic={() => handleSelectViewMode("paramedic")}
-=======
->>>>>>> 8867beeadd7ed09ee5e9091c5a59a4a0ecc4c462
             incomingAlert={incomingAlert}
             onAcknowledgeAlert={handleAcknowledgeAlert}
             authenticatedUser={authUser}
@@ -635,52 +570,6 @@ export function App() {
             onCreatePatient={handleCreatePatient}
           />
 
-<<<<<<< HEAD
-          {/* Compact Desktop & Tablet Quick Workflow Tabs */}
-          <div className="px-3 sm:px-6 lg:px-8 pt-3 w-full max-w-[1440px] mx-auto">
-            <div className="inline-flex flex-wrap items-center gap-1.5 p-1 rounded-2xl bg-white/80 border border-slate-200/90 shadow-sm">
-              <button
-                id="quick-tab-capture"
-                type="button"
-                onClick={() => setActiveTab("capture")}
-                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold transition-all min-h-[38px] ${
-                  activeTab === "capture"
-                    ? "bg-teal-600 text-white shadow-sm"
-                    : "text-slate-600 hover:text-slate-900 hover:bg-slate-100"
-                }`}
-              >
-                <Mic className="w-3.5 h-3.5" />
-                <span>Voice &amp; Med Capture</span>
-              </button>
-
-              <button
-                id="quick-tab-clinical"
-                type="button"
-                onClick={() => setActiveTab("clinical")}
-                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold transition-all min-h-[38px] ${
-                  activeTab === "clinical"
-                    ? "bg-teal-600 text-white shadow-sm"
-                    : "text-slate-600 hover:text-slate-900 hover:bg-slate-100"
-                }`}
-              >
-                <UserRoundCheck className="w-3.5 h-3.5" />
-                <span>Patient Clinical Info &amp; Handover</span>
-              </button>
-
-              <button
-                id="quick-tab-runsheet"
-                type="button"
-                onClick={() => setActiveTab("runsheet")}
-                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold transition-all min-h-[38px] ${
-                  activeTab === "runsheet"
-                    ? "bg-teal-600 text-white shadow-sm"
-                    : "text-slate-600 hover:text-slate-900 hover:bg-slate-100"
-                }`}
-              >
-                <ClipboardList className="w-3.5 h-3.5" />
-                <span>Verified Run-Sheet ({records.length})</span>
-              </button>
-=======
           {/* Compact Paramedic Shift & Patient Control Bar */}
           <div className="px-3 sm:px-6 lg:px-8 pt-3 w-full max-w-[1440px] mx-auto space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2.5 bg-white border border-slate-200 rounded-xl px-3.5 py-2 shadow-sm">
@@ -765,7 +654,6 @@ export function App() {
                   </button>
                 )}
               </div>
->>>>>>> 8867beeadd7ed09ee5e9091c5a59a4a0ecc4c462
             </div>
           </div>
 
@@ -778,36 +666,6 @@ export function App() {
                   Opening patient chart...
                 </p>
               </div>
-<<<<<<< HEAD
-            ) : activeTab === "capture" ? (
-              <CaptureTab
-                key={activePatientId}
-                activePatient={activePatient}
-                onRecordSealed={handleRecordSealed}
-                onNavigateToHospital={() => handleSelectViewMode("hospital")}
-                onNavigateToRunSheet={() => setActiveTab("runsheet")}
-                onNavigateToClinicalInfo={() => setActiveTab("clinical")}
-                recordCount={records.length}
-              />
-            ) : activeTab === "clinical" ? (
-              <PatientClinicalInfoTab
-                key={`clinical-${activePatientId}`}
-                activePatient={activePatient}
-                records={records}
-                onGoToCapture={() => setActiveTab("capture")}
-                onNavigateToHospital={() => handleSelectViewMode("hospital")}
-                onHandoverSubmitted={handleHandoverSubmitted}
-                onProfileUpdated={() => loadRecords(activePatientId)}
-              />
-            ) : (
-              <RunSheetTab
-                activePatient={activePatient}
-                records={records}
-                onRefreshRecords={() => loadRecords(activePatientId)}
-                onGoToCapture={() => setActiveTab("capture")}
-                onGoToClinicalInfo={() => setActiveTab("clinical")}
-              />
-=======
             ) : (
               <>
                 {/* A. Patient Information */}
@@ -878,7 +736,6 @@ export function App() {
                   />
                 </section>
               </>
->>>>>>> 8867beeadd7ed09ee5e9091c5a59a4a0ecc4c462
             )}
           </main>
 
