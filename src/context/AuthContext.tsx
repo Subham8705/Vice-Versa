@@ -3,6 +3,7 @@ import {
   onAuthStateChanged,
   signInWithEmailAndPassword,
   createUserWithEmailAndPassword,
+  sendEmailVerification,
   signInWithPopup,
   signOut,
   type User,
@@ -74,19 +75,23 @@ export function mapAuthErrorMessage(err: unknown): string {
       : '';
 
   switch (code) {
-    case 'auth/invalid-credential':
-    case 'auth/wrong-password':
-    case 'auth/user-not-found':
-      return 'Incorrect email or password. Please try again.';
-    case 'auth/email-already-in-use':
-      return 'An account with this email already exists. Try logging in instead.';
-    case 'auth/weak-password':
-      return 'Please choose a stronger password (at least 6 characters).';
     case 'auth/invalid-email':
-      return 'Please enter a valid email address.';
+      return 'Invalid email format. Please check the email address.';
+    case 'auth/user-not-found':
+      return 'No account found with this email. Please create an account first.';
+    case 'auth/wrong-password':
+      return 'Incorrect password. Please try again.';
+    case 'auth/invalid-credential':
+      return 'No matching account found or incorrect password. Check your email or create an account first.';
+    case 'auth/email-already-in-use':
+      return 'This email already has an account. Switch to Log In instead.';
+    case 'auth/weak-password':
+      return 'Password must be at least 6 characters long.';
+    case 'auth/unauthorized-domain':
+      return 'This domain is not authorized in Firebase Console yet. Add it under Authentication -> Settings -> Authorized domains.';
     case 'auth/popup-closed-by-user':
     case 'auth/cancelled-popup-request':
-      return 'Sign-in window was closed before completing.';
+      return 'Google sign-in was cancelled.';
     case 'auth/network-request-failed':
       return 'No internet connection right now. Please reconnect to sign in.';
     case 'auth/too-many-requests':
@@ -177,7 +182,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
       if (selectedRole) setRole(selectedRole);
       try {
-        await createUserWithEmailAndPassword(auth, email.trim(), password);
+        const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
+        // Silently trigger email verification in the background without blocking login
+        void sendEmailVerification(cred.user).catch(() => undefined);
       } catch (err) {
         throw new Error(mapAuthErrorMessage(err));
       }

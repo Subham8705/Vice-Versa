@@ -153,7 +153,7 @@ export const ParamedicPatientInfoSection: React.FC<ParamedicPatientInfoSectionPr
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2.5">
         <div className="flex items-center gap-2 flex-wrap">
           <User className="w-4 h-4 text-teal-600" />
-          <h3 className="text-sm font-bold text-slate-900">A. Patient Information</h3>
+          <h3 className="text-sm font-bold text-slate-900">Patient Information</h3>
           <span className="font-mono text-[11px] font-semibold px-2 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200">
             {activePatient.id}
           </span>
@@ -591,6 +591,7 @@ export const ParamedicVitalsSection: React.FC<ParamedicVitalsSectionProps> = ({
   const [temp, setTemp] = useState('');
   const [gcs, setGcs] = useState('');
   const [isSaving, setIsSaving] = useState(false);
+  const [isExpanded, setIsExpanded] = useState(false);
 
   useEffect(() => {
     const pid = activePatient?.id;
@@ -677,23 +678,40 @@ export const ParamedicVitalsSection: React.FC<ParamedicVitalsSectionProps> = ({
   const vitals = profile?.vitals ?? [];
 
   return (
-    <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 shadow-xs space-y-3.5">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2.5">
+    <div className="bg-white border border-slate-200 rounded-xl shadow-xs overflow-hidden">
+      <button
+        id="btn-toggle-vitals"
+        type="button"
+        onClick={() => setIsExpanded((prev) => !prev)}
+        className="w-full px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-left hover:bg-slate-50 transition-colors"
+      >
         <div className="flex items-center gap-2">
-          <HeartPulse className="w-4 h-4 text-rose-600" />
-          <h3 className="text-sm font-bold text-slate-900">C. Vitals</h3>
-          <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-slate-100 text-slate-600">
-            {vitals.length} recorded
+          <HeartPulse className="w-4 h-4 text-rose-600 shrink-0" />
+          <span className="text-xs font-bold text-slate-800">
+            {isExpanded ? 'Vitals (Optional)' : '+ Add Vitals (Optional)'}
           </span>
+          {vitals.length > 0 && (
+            <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-teal-50 text-teal-700 border border-teal-200">
+              {vitals.length} recorded
+            </span>
+          )}
         </div>
-        {vitals[0] && (
-          <span className="text-xs font-mono text-slate-600">
-            Latest: BP {vitals[0].bloodPressureSystolic ?? '--'}/
-            {vitals[0].bloodPressureDiastolic ?? '--'} · HR {vitals[0].heartRate ?? '--'} · SpO2{' '}
-            {vitals[0].spo2 ?? '--'}% · GCS {vitals[0].gcs ?? '--'}
-          </span>
-        )}
-      </div>
+        <div className="flex items-center gap-2">
+          {vitals[0] && (
+            <span className="text-[11px] font-mono text-slate-500">
+              BP {vitals[0].bloodPressureSystolic ?? '--'}/{vitals[0].bloodPressureDiastolic ?? '--'} · HR {vitals[0].heartRate ?? '--'} · SpO2 {vitals[0].spo2 ?? '--'}% · GCS {vitals[0].gcs ?? '--'}
+            </span>
+          )}
+          {isExpanded ? (
+            <ChevronUp className="w-4 h-4 text-slate-400" />
+          ) : (
+            <ChevronDown className="w-4 h-4 text-slate-400" />
+          )}
+        </div>
+      </button>
+
+      {isExpanded && (
+        <div className="px-4 pb-4 pt-2 border-t border-slate-100 space-y-3.5">
 
       {/* Compact Vitals Entry Row */}
       <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2 items-end text-xs">
@@ -835,6 +853,8 @@ export const ParamedicVitalsSection: React.FC<ParamedicVitalsSectionProps> = ({
               ))}
             </tbody>
           </table>
+        </div>
+      )}
         </div>
       )}
     </div>

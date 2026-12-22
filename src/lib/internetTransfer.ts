@@ -1,5 +1,10 @@
 import { sha256 } from './chain';
 import {
+  buildApiHeaders,
+  markLegacyApiUnauthorized,
+  shouldSkipLegacyApiPolling,
+} from './apiAuthGuard';
+import {
   acknowledgeIncomingEncounterInED,
   getDB,
   upsertHospitalIncomingEncounter,
@@ -401,18 +406,26 @@ export async function syncPendingInternetHandoversForED(): Promise<number> {
     typeof fetch !== 'function' ||
     typeof window === 'undefined' ||
     window.location.origin === 'null' ||
-    window.location.protocol === 'file:'
+    window.location.protocol === 'file:' ||
+    shouldSkipLegacyApiPolling()
   ) {
     return 0;
   }
 
   try {
+    const headers = await buildApiHeaders();
     const resp = await fetch('/api/handover/pending', {
       method: 'GET',
       credentials: 'include',
+      headers,
     });
     diagnosticsState.lastRetrievalStatus = resp.status;
     diagnosticsState.backendReachable = true;
+    if (resp.status === 401 || resp.status === 403) {
+      markLegacyApiUnauthorized();
+      diagnosticsState.lastTransferError = null;
+      return 0;
+    }
     if (!resp.ok) {
       diagnosticsState.lastTransferError = `ED pending fetch returned HTTP ${resp.status}.`;
       return 0;
@@ -534,17 +547,23 @@ export async function notifyServerEDReconcile(encounterId: string): Promise<void
     typeof fetch !== 'function' ||
     typeof window === 'undefined' ||
     window.location.origin === 'null' ||
-    window.location.protocol === 'file:'
+    window.location.protocol === 'file:' ||
+    shouldSkipLegacyApiPolling()
   ) {
     return;
   }
   try {
+    const headers = await buildApiHeaders({ 'Content-Type': 'application/json' });
     const resp = await fetch(`/api/handover/${encodeURIComponent(encounterId)}/reconcile`, {
       method: 'POST',
       credentials: 'include',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({}),
     });
+    if (resp.status === 401 || resp.status === 403) {
+      markLegacyApiUnauthorized();
+      return;
+    }
     if (resp.ok) {
       console.info('[F2R Handover] ED reconciliation synced to server:', { encounterId });
     }
@@ -563,15 +582,22 @@ export async function syncParamedicEncounterStatuses(encounterId: string): Promi
     typeof fetch !== 'function' ||
     typeof window === 'undefined' ||
     window.location.origin === 'null' ||
-    window.location.protocol === 'file:'
+    window.location.protocol === 'file:' ||
+    shouldSkipLegacyApiPolling()
   ) {
     return false;
   }
   try {
+    const headers = await buildApiHeaders();
     const resp = await fetch(`/api/handover/${encodeURIComponent(encounterId)}/status`, {
       method: 'GET',
       credentials: 'include',
+      headers,
     });
+    if (resp.status === 401 || resp.status === 403) {
+      markLegacyApiUnauthorized();
+      return false;
+    }
     if (!resp.ok) return false;
     const st = (await resp.json()) as {
       internetReceived: boolean;

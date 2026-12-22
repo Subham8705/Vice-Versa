@@ -1,15 +1,16 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  AlertTriangle,
   CheckCircle2,
-  Clock,
+  ChevronDown,
+  ChevronUp,
+  ClipboardList,
   Download,
-  Printer,
+  Lock,
+  Maximize2,
   QrCode,
   Radio,
-  RefreshCw,
   Send,
-  Settings2,
+  ShieldCheck,
   Wifi,
   WifiOff,
 } from 'lucide-react';
@@ -25,14 +26,11 @@ import {
   initiateThreeChannelHandover,
   invalidateStaleQrIfChanged,
   markQrGeneratedForEncounter,
-  restoreInternetAndSync,
 } from '../lib/handoverManager';
 import {
   getInternetQueueItems,
   isInternetAvailable,
-  setInternetSimulatedOnline,
   subscribeInternetQueueUpdates,
-  syncParamedicEncounterStatuses,
 } from '../lib/internetTransfer';
 import {
   DEFAULT_HOSPITAL_NAME,
@@ -41,82 +39,39 @@ import {
   revokePatientQRToken,
   type GeneratedQRResult,
 } from '../lib/qrHandover';
-import {
-  getRadioQueueItems,
-  getRadioSimulationConfig,
-  RADIO_SIMULATOR_LABEL,
-  updateRadioSimulationConfig,
-} from '../lib/radioSimulator';
+import { peekOutboxPacket } from '../codebook/bridge';
+import { formatInterventionDisplay, formatTimeHHMM } from '../lib/fhir';
 import type {
+  ConfirmedRecord,
   HandoverChannelState,
   HospitalIncomingEncounter,
   InternetQueueItem,
   PatientEncounter,
   RadioPriority,
-  RadioQueueItem,
-  RadioSimulationConfig,
   UnifiedClinicalHandoverRecord,
 } from '../lib/types';
 import { PatientQRModal } from './PatientQRModal';
 import { DeviceAuthorizationNotice } from './DeviceAuthorizationNotice';
-import { AcousticHandoverPanel } from './AcousticHandoverPanel';
-import { LoraTelemetrySimulatorPanel } from './LoraTelemetrySimulatorPanel';
+import { AcousticTxPanel } from './AcousticTxPanel';
 
 interface ThreeChannelTransferPanelProps {
   activePatient: PatientEncounter | null;
+  records?: ConfirmedRecord[];
   onHandoverDispatched?: () => void;
-}
-
-type TrackerStageStatus =
-  | 'Pending'
-  | 'Sending'
-  | 'Sent'
-  | 'Received'
-  | 'Acknowledged'
-  | 'Awaiting full record'
-  | 'Awaiting QR'
-  | 'Under review'
-  | 'Accepted'
-  | 'Reconciled'
-  | 'Failed';
-
-function badgeStyleForStatus(status: string): string {
-  switch (status) {
-    case 'Reconciled':
-    case 'Accepted':
-    case 'Acknowledged':
-    case 'Received':
-      return 'bg-emerald-50 text-emerald-800 border-emerald-200';
-    case 'Sent':
-    case 'Sending':
-    case 'Under review':
-      return 'bg-cyan-50 text-cyan-800 border-cyan-200';
-    case 'Awaiting full record':
-    case 'Awaiting QR':
-      return 'bg-amber-50 text-amber-800 border-amber-200';
-    case 'Failed':
-      return 'bg-rose-50 text-rose-800 border-rose-200';
-    default:
-      return 'bg-slate-100 text-slate-600 border-slate-200';
-  }
 }
 
 export const ThreeChannelTransferPanel: React.FC<ThreeChannelTransferPanelProps> = ({
   activePatient,
+  records = [],
   onHandoverDispatched,
 }) => {
   const [channelState, setChannelState] = useState<HandoverChannelState | null>(null);
   const [internetItem, setInternetItem] = useState<InternetQueueItem | null>(null);
-  const [radioItem, setRadioItem] = useState<RadioQueueItem | null>(null);
   const [incomingEncounter, setIncomingEncounter] =
     useState<HospitalIncomingEncounter | null>(null);
   const [internetOnline, setInternetOnline] = useState<boolean>(() => isInternetAvailable());
-  const [radioCfg, setRadioCfg] = useState<RadioSimulationConfig>(() =>
-    getRadioSimulationConfig()
-  );
   const [priority, setPriority] = useState<RadioPriority>('URGENT');
   const [eta, setEta] = useState<string>('8 min');
-  const [showSimControls, setShowSimControls] = useState(false);
   const [isInitiating, setIsInitiating] = useState(false);
   const [qrState, setQrState] = useState<{
     handover: UnifiedClinicalHandoverRecord;
@@ -124,22 +79,49 @@ export const ThreeChannelTransferPanel: React.FC<ThreeChannelTransferPanelProps>
   } | null>(null);
   const [showQrModal, setShowQrModal] = useState(false);
   const [dispatchBanner, setDispatchBanner] = useState<string | null>(null);
+  const [showTreatmentsDrawer, setShowTreatmentsDrawer] = useState(false);
+  const [showCiphertext, setShowCiphertext] = useState(false);
+  const [outboxCiphertext, setOutboxCiphertext] = useState<string | null>(() =>
+    peekOutboxPacket()
+  );
+
+  // Build concise summary of logged treatments for the VHF Radio card
+  const defaultRadioSummary = useMemo(() => {
+    if (records.length === 0) return '';
+    return records
+      .map((r) => {
+        const name = formatInterventionDisplay(r);
+        const dose = r.unit !== 'N/A' ? ` ${r.dose} ${r.unit}` : '';
+        const route = r.route && r.route !== 'N/A' ? ` ${r.route}` : '';
+        const reason = r.reason ? ` (${r.reason})` : '';
+        return `${name}${dose}${route}${reason}`;
+      })
+      .join('; ');
+  }, [records]);
+
+  const [radioMessage, setRadioMessage] = useState<string>('');
+  useEffect(() => {
+    if (!radioMessage && defaultRadioSummary) {
+      setRadioMessage(defaultRadioSummary);
+    }
+  }, [defaultRadioSummary, radioMessage]);
 
   const refreshChannelStatus = useCallback(async () => {
+    setInternetOnline(isInternetAvailable());
+    setOutboxCiphertext(peekOutboxPacket());
+
     if (!activePatient) {
       setChannelState(null);
       setInternetItem(null);
-      setRadioItem(null);
       setIncomingEncounter(null);
       setQrState(null);
       return;
     }
 
     const db = getDB();
-    const [st, netRows, radRows, latestHandover, encRow] = await Promise.all([
+    const [st, netRows, latestHandover, encRow] = await Promise.all([
       getChannelState(activePatient.encounterId),
       getInternetQueueItems(),
-      getRadioQueueItems(),
       getLatestHandoverForPatient(activePatient.id),
       db.hospitalIncomingEncounters.get(activePatient.encounterId),
     ]);
@@ -154,12 +136,8 @@ export const ThreeChannelTransferPanel: React.FC<ThreeChannelTransferPanelProps>
     setInternetItem(
       netRows.find((r) => r.encounterId === activePatient.encounterId) ?? null
     );
-    setRadioItem(
-      radRows.find((r) => r.encounterId === activePatient.encounterId) ?? null
-    );
     setIncomingEncounter(encRow ?? null);
 
-    // Clear stale QR preview if active patient changed
     setQrState((prev) =>
       prev && prev.handover.encounterId === activePatient.encounterId ? prev : null
     );
@@ -170,51 +148,20 @@ export const ThreeChannelTransferPanel: React.FC<ThreeChannelTransferPanelProps>
     const unsub = subscribeInternetQueueUpdates(() => {
       void refreshChannelStatus();
     });
-    const pollId = setInterval(() => {
-      if (!activePatient?.encounterId) return;
-      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
-      void syncParamedicEncounterStatuses(activePatient.encounterId).then((changed) => {
-        if (changed) {
-          void refreshChannelStatus();
-        }
-      });
-    }, 3000);
+    const onStorage = () => {
+      setOutboxCiphertext(peekOutboxPacket());
+    };
+    window.addEventListener('storage', onStorage);
     return () => {
       unsub();
-      clearInterval(pollId);
+      window.removeEventListener('storage', onStorage);
     };
-  }, [refreshChannelStatus, activePatient?.encounterId]);
+  }, [refreshChannelStatus]);
 
-  const handleToggleInternet = async () => {
-    const next = !internetOnline;
-    setInternetSimulatedOnline(next);
-    setInternetOnline(next);
-    if (next) {
-      const flushed = await restoreInternetAndSync({ force: true, setSimulatedOnline: true });
-      if (flushed > 0) {
-        setDispatchBanner(`Internet restored — synced ${flushed} queued handover(s) to ED.`);
-      }
-      await refreshChannelStatus();
-      onHandoverDispatched?.();
-    }
-  };
-
-  const handleRadioConfigPatch = (patch: Partial<RadioSimulationConfig>) => {
-    const updated = updateRadioSimulationConfig(patch);
-    setRadioCfg(updated);
-  };
-
-  /**
-   * Single primary Paramedic action:
-   * 1. Ensure patient info is saved & encounterId is valid
-   * 2. Verify clinical record & generate encrypted handover locally
-   * 3. Automatically select channel (Internet -> Simulated Radio -> QR Fallback)
-   * 4. Pre-generate encounter-bound Encrypted QR so fallback is always ready
-   */
   const handleInitiateHandover = async () => {
     if (!activePatient) return;
     if (!activePatient.encounterId || !activePatient.encounterId.trim()) {
-      setDispatchBanner('Cannot initiate handover: active Encounter ID is missing.');
+      setDispatchBanner('Active encounter ID is missing.');
       return;
     }
 
@@ -263,7 +210,7 @@ export const ThreeChannelTransferPanel: React.FC<ThreeChannelTransferPanelProps>
       onHandoverDispatched?.();
     } catch (err) {
       setDispatchBanner(
-        err instanceof Error ? err.message : 'Unable to initiate patient handover.'
+        err instanceof Error ? err.message : 'Unable to send patient handover.'
       );
     } finally {
       setIsInitiating(false);
@@ -298,450 +245,308 @@ export const ThreeChannelTransferPanel: React.FC<ThreeChannelTransferPanelProps>
     link.click();
   };
 
-  const handleRetryQueue = async () => {
-    const count = await restoreInternetAndSync({ force: true });
-    setDispatchBanner(
-      count > 0
-        ? `Retried ${count} queued Internet handover(s).`
-        : 'No queued Internet handovers are currently due or Internet is offline.'
-    );
-    await refreshChannelStatus();
-    onHandoverDispatched?.();
-  };
-
-  const hasInitiated = Boolean(channelState || internetItem || radioItem || incomingEncounter);
-  const fullRecordAtHospital = Boolean(
-    incomingEncounter?.fullRecordReceived || incomingEncounter?.fullRecordHandover
-  );
-  const alertAcked = Boolean(
-    incomingEncounter?.alertAcknowledged ||
-      radioItem?.status === 'ACKNOWLEDGED' ||
-      internetItem?.status === 'DELIVERED'
-  );
-  const hospitalAccepted = Boolean(incomingEncounter?.hospitalAccepted);
-  const reconciled = Boolean(incomingEncounter?.reconciled);
-
-  const stage1: TrackerStageStatus = hasInitiated ? 'Sent' : 'Pending';
-  const stage2Label = !hasInitiated
-    ? 'Pending'
-    : channelState?.selectedChannel === 'internet'
-    ? 'Internet'
-    : channelState?.selectedChannel === 'radio'
-    ? 'Simulated Radio'
-    : 'Awaiting QR';
-  const stage3: TrackerStageStatus = !hasInitiated
-    ? 'Pending'
-    : internetItem?.status === 'FAILED' || radioItem?.status === 'FAILED'
-    ? channelState?.selectedChannel === 'qr'
-      ? 'Awaiting QR'
-      : 'Failed'
-    : internetItem?.status === 'TRANSMITTING' || radioItem?.status === 'TRANSMITTING'
-    ? 'Sending'
-    : 'Sent';
-  const stage4: TrackerStageStatus = !hasInitiated
-    ? 'Pending'
-    : alertAcked
-    ? 'Acknowledged'
-    : incomingEncounter?.alertReceived || fullRecordAtHospital
-    ? 'Received'
-    : channelState?.selectedChannel === 'qr'
-    ? 'Awaiting QR'
-    : 'Pending';
-  const stage5: TrackerStageStatus = !hasInitiated
-    ? 'Pending'
-    : fullRecordAtHospital
-    ? 'Received'
-    : channelState?.selectedChannel === 'radio'
-    ? 'Awaiting full record'
-    : 'Awaiting QR';
-  const stage6: TrackerStageStatus = !hasInitiated
-    ? 'Pending'
-    : hospitalAccepted
-    ? 'Accepted'
-    : fullRecordAtHospital
-    ? 'Under review'
-    : 'Pending';
-  const stage7: TrackerStageStatus = !hasInitiated
-    ? 'Pending'
-    : reconciled
-    ? 'Reconciled'
-    : 'Pending';
-
-  const needsQrFallback = hasInitiated && !fullRecordAtHospital;
-  const clinicalHandoverSummary = !hasInitiated
-    ? 'Ready to hand over'
-    : reconciled || hospitalAccepted
-    ? 'Handover accepted'
-    : fullRecordAtHospital
-    ? 'Patient record delivered · Awaiting hospital review'
-    : internetItem?.status === 'FAILED'
-    ? 'Delivery failed — retry available'
-    : internetItem?.status === 'TRANSMITTING'
-    ? 'Sending patient record'
-    : 'Awaiting hospital review';
+  const isReconciled = Boolean(incomingEncounter?.reconciled);
+  const packetBytes = outboxCiphertext ? outboxCiphertext.length : 0;
 
   return (
-    <div
-      id="three-channel-handover-panel"
-      className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 shadow-xs space-y-4"
-    >
-      {/* Primary Single Handover Action */}
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-slate-100 pb-3.5">
-        <div>
-          <h3 className="text-sm sm:text-base font-bold text-slate-900">
-            E. Patient Handover
-          </h3>
-          <p className="text-xs text-slate-500 mt-0.5">
-            Automatically selects: 1. Internet (Full Record) → 2. Simulated Radio (Alert) → 3. Encrypted QR Fallback
-          </p>
+    <div id="three-channel-handover-panel" className="space-y-4">
+      {/* Compact Header Bar: Logged Treatments Pill + Priority + ETA */}
+      <div className="bg-white border border-slate-200 rounded-2xl px-4 py-3 shadow-xs flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            id="btn-toggle-logged-treatments"
+            type="button"
+            onClick={() => setShowTreatmentsDrawer((v) => !v)}
+            className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-teal-50 hover:bg-teal-100 text-teal-800 border border-teal-200 text-xs font-semibold transition-colors"
+          >
+            <ClipboardList className="w-3.5 h-3.5" />
+            <span>
+              {activePatient?.id ?? 'Patient'} · {records.length} Treatment
+              {records.length === 1 ? '' : 's'} Logged
+            </span>
+            <span className="text-teal-600 font-bold">
+              {showTreatmentsDrawer ? 'Hide' : 'View'}
+            </span>
+            {showTreatmentsDrawer ? (
+              <ChevronUp className="w-3.5 h-3.5" />
+            ) : (
+              <ChevronDown className="w-3.5 h-3.5" />
+            )}
+          </button>
+
+          {isReconciled ? (
+            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-semibold">
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              ED Reconciled
+            </span>
+          ) : internetItem?.status === 'DELIVERED' ? (
+            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-cyan-50 text-cyan-800 border border-cyan-200 text-xs font-semibold">
+              Sent to ED
+            </span>
+          ) : null}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <select
-            aria-label="Emergency Priority"
+            aria-label="Priority"
             value={priority}
             onChange={(e) => setPriority(e.target.value as RadioPriority)}
-            className="h-9 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-semibold text-slate-800"
+            className="h-9 rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-teal-500/20"
           >
-            <option value="CRITICAL">Priority: CRITICAL</option>
-            <option value="URGENT">Priority: URGENT</option>
-            <option value="PRIORITY">Priority: PRIORITY</option>
+            <option value="CRITICAL">Critical</option>
+            <option value="URGENT">Urgent</option>
+            <option value="PRIORITY">Priority</option>
           </select>
 
           <input
             type="text"
             value={eta}
             onChange={(e) => setEta(e.target.value)}
-            placeholder="ETA (e.g. 8 min)"
+            placeholder="ETA (8 min)"
             aria-label="Estimated Arrival Time"
-            className="h-9 w-24 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-800"
+            className="h-9 w-24 rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-teal-500/20"
           />
 
-          <button
-            id="btn-initiate-patient-handover"
-            type="button"
-            disabled={!activePatient || isInitiating}
-            onClick={() => void handleInitiateHandover()}
-            className="inline-flex items-center gap-1.5 h-10 px-4 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold uppercase tracking-wider shadow-xs disabled:opacity-50"
+          <span
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-[11px] font-semibold border ${
+              internetOnline
+                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                : 'bg-amber-50 text-amber-800 border-amber-200'
+            }`}
           >
-            <Send className="w-3.5 h-3.5" />
-            <span>{isInitiating ? 'Initiating...' : 'INITIATE PATIENT HANDOVER'}</span>
-          </button>
+            {internetOnline ? (
+              <Wifi className="w-3.5 h-3.5" />
+            ) : (
+              <WifiOff className="w-3.5 h-3.5" />
+            )}
+            <span>{internetOnline ? 'Online' : 'Offline'}</span>
+          </span>
         </div>
       </div>
+
+      {/* Expandable Logged Treatments Quick Drawer (Replaces giant empty Run-Sheet card) */}
+      {showTreatmentsDrawer && (
+        <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-xs space-y-2.5">
+          {records.length === 0 ? (
+            <p className="text-xs text-slate-500 text-center py-3">
+              No treatments logged yet. Complete Step 2 above to record medications or procedures.
+            </p>
+          ) : (
+            <div className="divide-y divide-slate-100">
+              {records.map((r) => (
+                <div
+                  key={r.id}
+                  className="py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-mono font-bold text-teal-700 bg-teal-50 px-2 py-0.5 rounded-md">
+                      {formatTimeHHMM(r.administeredAt)}
+                    </span>
+                    <span className="font-bold text-slate-900">
+                      {formatInterventionDisplay(r)}
+                    </span>
+                    {!r.isProcedure && r.unit !== 'N/A' && (
+                      <span className="text-slate-600 font-medium">
+                        {r.dose} {r.unit}
+                      </span>
+                    )}
+                    {!r.isProcedure && r.route && r.route !== 'N/A' && (
+                      <span className="uppercase text-[11px] font-semibold px-1.5 py-0.5 rounded bg-slate-100 text-slate-700">
+                        {r.route}
+                      </span>
+                    )}
+                    {r.reason && (
+                      <span className="text-slate-500 capitalize">· {r.reason}</span>
+                    )}
+                  </div>
+                  <span className="text-[11px] text-slate-400 italic truncate max-w-[260px]">
+                    {r.additionalDetails || r.rawText}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {dispatchBanner && (
         <div
           id="three-channel-dispatch-banner"
-          className="rounded-lg bg-slate-50 border border-slate-200 px-3.5 py-2.5 text-xs font-medium text-slate-800 flex items-center gap-2"
+          className="rounded-xl bg-teal-50 border border-teal-200 px-3.5 py-2.5 text-xs font-medium text-teal-900 flex items-center gap-2"
         >
           <CheckCircle2 className="w-4 h-4 text-teal-600 shrink-0" />
           <span>{dispatchBanner}</span>
         </div>
       )}
 
-      {/* 7-Stage Paramedic Handover Progress Tracker */}
-      <div
-        id="paramedic-handover-tracker"
-        className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2.5"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs font-bold text-slate-800">
-              Handover Progress ({activePatient?.id ?? '—'} · {activePatient?.encounterId ?? '—'})
-            </span>
-            <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-teal-50 text-teal-800 border border-teal-200">
-              {clinicalHandoverSummary}
-            </span>
-          </div>
-          <div className="flex items-center gap-1.5">
-            {internetItem?.status === 'QUEUED' && (
-              <button
-                type="button"
-                onClick={() => void handleRetryQueue()}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold bg-white border border-slate-300 text-slate-700 hover:bg-slate-100"
-              >
-                <RefreshCw className="w-3 h-3" />
-                Retry Queued Upload
-              </button>
-            )}
-            <button
-              id="btn-toggle-sim-controls"
-              type="button"
-              onClick={() => setShowSimControls((prev) => !prev)}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold bg-white border border-slate-300 text-slate-700 hover:bg-slate-100"
-            >
-              <Settings2 className="w-3 h-3" />
-              <span>Channel Simulator</span>
-            </button>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-2 text-[11px]">
-          {[
-            { step: '1. Record Saved', status: stage1 },
-            { step: '2. Channel', status: stage2Label },
-            { step: '3. Transfer', status: stage3 },
-            { step: '4. Alert/Data Rx', status: stage4 },
-            { step: '5. Full Record Rx', status: stage5 },
-            { step: '6. ED Accepted', status: stage6 },
-            { step: '7. Reconciled', status: stage7 },
-          ].map((item) => (
-            <div
-              key={item.step}
-              className="rounded-lg border border-slate-200 bg-white px-2.5 py-2 flex flex-col justify-between gap-1"
-            >
-              <span className="font-semibold text-slate-600">{item.step}</span>
-              <span
-                className={`inline-block self-start text-[10px] font-bold px-2 py-0.5 rounded-full border ${badgeStyleForStatus(
-                  item.status
-                )}`}
-              >
-                {item.status}
-              </span>
-            </div>
-          ))}
-        </div>
-      </div>
-
-      {/* Compact Three-Channel Status Strip */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 text-xs">
-        <div className="rounded-lg border border-slate-200 px-3 py-2 flex items-center justify-between">
-          <span className="font-semibold text-slate-700 flex items-center gap-1.5">
-            {internetOnline ? (
-              <Wifi className="w-3.5 h-3.5 text-emerald-600" />
-            ) : (
-              <WifiOff className="w-3.5 h-3.5 text-amber-600" />
-            )}
-            Internet
-          </span>
-          <span className="font-mono text-[11px] font-bold text-slate-800">
-            {internetItem?.status || (internetOnline ? 'Connected' : 'Pending / Offline')}
-          </span>
-        </div>
-
-        <div className="rounded-lg border border-slate-200 px-3 py-2 flex items-center justify-between">
-          <span className="font-semibold text-slate-700 flex items-center gap-1.5">
-            <Radio className="w-3.5 h-3.5 text-indigo-600" />
-            Simulated Radio
-          </span>
-          <span className="font-mono text-[11px] font-bold text-slate-800">
-            {radioItem?.status || (radioCfg.radioEnabled ? 'Connected (Sim)' : 'Unavailable')}
-          </span>
-        </div>
-
-        <div className="rounded-lg border border-slate-200 px-3 py-2 flex items-center justify-between">
-          <span className="font-semibold text-slate-700 flex items-center gap-1.5">
-            <QrCode className="w-3.5 h-3.5 text-teal-600" />
-            Encrypted QR
-          </span>
-          <span className="font-mono text-[11px] font-bold text-slate-800">
-            {channelState?.qrStatus || (qrState ? 'Generated' : 'Ready')}
-          </span>
-        </div>
-      </div>
-
-      {/* Silent unless device is unauthorized / un-enrolled */}
       <DeviceAuthorizationNotice theme="light" />
 
-      {/* Real Acoustic Modem (ggwave) + Independent Simulated LoRa Telemetry */}
-      <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
-        <AcousticHandoverPanel
-          role="paramedic"
-          theme="light"
-          activePatient={activePatient}
-          priority={priority}
-          eta={eta}
-          onAckReceivedInParamedic={() => {
-            void refreshChannelStatus();
-          }}
-        />
-        <LoraTelemetrySimulatorPanel theme="light" />
-      </div>
-
-      {/* QR Fallback Box (Shown whenever full record has NOT been delivered to ED) */}
-      {(needsQrFallback || qrState) && (
-        <div
-          id="paramedic-qr-fallback-box"
-          className={`rounded-xl border p-4 space-y-3 ${
-            needsQrFallback
-              ? 'border-amber-300 bg-amber-50/50'
-              : 'border-slate-200 bg-slate-50/60'
-          }`}
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              {needsQrFallback ? (
-                <div className="text-xs font-bold text-amber-900 flex items-center gap-1.5">
-                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
-                  <span>Full handover pending — QR required at hospital</span>
+      {/* 3 Clear, Distinct Handover Channel Cards */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 items-stretch">
+        {/* Card 1: Encrypted Network Sync (Clinical Codebook) */}
+        <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 shadow-xs flex flex-col justify-between gap-4">
+          <div className="space-y-3">
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-teal-50 border border-teal-200 text-teal-700 flex items-center justify-center shrink-0">
+                  <ShieldCheck className="w-4 h-4" />
                 </div>
-              ) : (
-                <div className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
-                  <QrCode className="w-4 h-4 text-teal-600 shrink-0" />
-                  <span>Encounter Encrypted QR Ready</span>
+                <div>
+                  <h4 className="text-sm font-bold text-slate-900">
+                    Encrypted Network Sync
+                  </h4>
+                  <p className="text-[11px] text-slate-500">
+                    Clinical Codebook
+                  </p>
                 </div>
-              )}
-              {activePatient && (
-                <p className="text-[11px] font-mono text-slate-600 mt-0.5">
-                  Patient: {activePatient.id} · Encounter: {activePatient.encounterId}
-                </p>
-              )}
+              </div>
+              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 whitespace-nowrap">
+                {internetItem?.status === 'DELIVERED' ? 'Sent' : 'Ready'}
+              </span>
             </div>
 
-            {qrState && (
-              <div className="flex flex-wrap items-center gap-2">
+            <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-3 space-y-1.5 text-xs">
+              <div className="flex items-center gap-1.5 font-semibold text-slate-800">
+                <Lock className="w-3.5 h-3.5 text-teal-600" />
+                <span>AES-256 Encrypted · Codebook Compressed</span>
+              </div>
+              <p className="text-[11px] text-slate-500">
+                {outboxCiphertext
+                  ? `Sealed payload ready: ${packetBytes} bytes`
+                  : 'Log an entry or click Send Handover to seal the encrypted payload.'}
+              </p>
+            </div>
+
+            {outboxCiphertext && (
+              <div className="space-y-1.5">
                 <button
                   type="button"
-                  onClick={handleDownloadQR}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                  onClick={() => setShowCiphertext((v) => !v)}
+                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-teal-700 hover:text-teal-900"
                 >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>Download QR</span>
+                  <span>{showCiphertext ? 'Hide' : 'Inspect'} Encrypted Payload</span>
+                  {showCiphertext ? (
+                    <ChevronUp className="w-3.5 h-3.5" />
+                  ) : (
+                    <ChevronDown className="w-3.5 h-3.5" />
+                  )}
                 </button>
-                <button
-                  type="button"
-                  onClick={() => setShowQrModal(true)}
-                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-slate-900 text-teal-300 text-xs font-bold hover:bg-slate-800"
-                >
-                  <Printer className="w-3.5 h-3.5" />
-                  <span>Open / Print QR</span>
-                </button>
+                {showCiphertext && (
+                  <pre className="rounded-xl bg-slate-900 text-teal-300 text-[10px] font-mono p-2.5 overflow-x-auto break-all whitespace-pre-wrap max-h-24 border border-slate-800">
+                    {outboxCiphertext}
+                  </pre>
+                )}
               </div>
             )}
           </div>
 
-          {qrState && (
-            <div className="flex flex-col sm:flex-row items-center gap-4 bg-white border border-slate-200 rounded-lg p-3">
-              <img
-                src={qrState.qrResult.qrDataUrl}
-                alt={`Encrypted QR for ${qrState.handover.patientId}`}
-                className="w-36 h-36 object-contain border border-slate-200 rounded-lg p-1 bg-white"
-              />
-              <div className="text-xs space-y-1 text-slate-700">
-                <div>
-                  <strong>Patient ID:</strong>{' '}
-                  <span className="font-mono">{qrState.handover.patientId}</span>
-                </div>
-                <div>
-                  <strong>Encounter ID:</strong>{' '}
-                  <span className="font-mono">{qrState.handover.encounterId}</span>
-                </div>
-                <div>
-                  <strong>QR Ref:</strong>{' '}
-                  <span className="font-mono">{qrState.qrResult.tokenRecord.tokenId}</span>
-                </div>
-                <div className="text-[11px] text-slate-500">
-                  Bound strictly to this patient and encounter. Scan in Emergency Dept View upon arrival.
-                </div>
+          <button
+            id="btn-initiate-patient-handover"
+            type="button"
+            disabled={!activePatient || isInitiating}
+            onClick={() => void handleInitiateHandover()}
+            className="w-full inline-flex items-center justify-center gap-2 h-10 px-4 rounded-xl bg-[#0F766E] hover:bg-[#0D625C] text-white text-xs font-bold shadow-xs disabled:opacity-50 transition-colors"
+          >
+            <Send className="w-3.5 h-3.5" />
+            <span>{isInitiating ? 'Encrypting & Sending...' : 'Send & Generate QR'}</span>
+          </button>
+        </div>
+
+        {/* Card 2: VHF Radio Transfer (Offline Audio Waves) */}
+        <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 shadow-xs flex flex-col gap-3">
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-xl bg-cyan-50 border border-cyan-200 text-cyan-700 flex items-center justify-center shrink-0">
+                <Radio className="w-4 h-4" />
+              </div>
+              <div>
+                <h4 className="text-sm font-bold text-slate-900">
+                  VHF Radio Transfer
+                </h4>
+                <p className="text-[11px] text-slate-500">
+                  Offline Audio Waves
+                </p>
               </div>
             </div>
-          )}
-        </div>
-      )}
-
-      {/* Prototype Channel Simulation Controls */}
-      {showSimControls && (
-        <div className="rounded-xl border border-indigo-200 bg-indigo-50/40 p-3.5 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs font-bold text-indigo-900">
-              {RADIO_SIMULATOR_LABEL} &amp; Connectivity Simulation
-            </span>
-            <span className="text-[11px] text-indigo-700 flex items-center gap-1">
-              <Clock className="w-3 h-3" />
-              Testing controls only
+            <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-cyan-50 text-cyan-800 border border-cyan-200">
+              TX Ready
             </span>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              id="btn-toggle-internet-sim"
-              type="button"
-              onClick={() => void handleToggleInternet()}
-              className={`px-3 py-1.5 rounded-md text-xs font-semibold border ${
-                internetOnline
-                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                  : 'bg-amber-50 text-amber-800 border-amber-200'
-              }`}
-            >
-              {internetOnline ? 'Internet: ON' : 'Internet: OFF'}
-            </button>
-            <button
-              id="btn-toggle-radio-sim"
-              type="button"
-              onClick={() => handleRadioConfigPatch({ radioEnabled: !radioCfg.radioEnabled })}
-              className={`px-3 py-1.5 rounded-md text-xs font-semibold border ${
-                radioCfg.radioEnabled
-                  ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
-                  : 'bg-slate-100 text-slate-600 border-slate-300'
-              }`}
-            >
-              {radioCfg.radioEnabled ? 'Simulated Radio: ON' : 'Simulated Radio: OFF'}
-            </button>
+          <AcousticTxPanel
+            compact
+            liveNoteText={radioMessage}
+            onLiveNoteTextChange={setRadioMessage}
+            latestConfirmedSummary={defaultRadioSummary}
+          />
+        </div>
+
+        {/* Card 3: Encrypted Offline QR (Zero-Network Failsafe) */}
+        <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 shadow-xs flex flex-col justify-between gap-4">
+          <div className="space-y-3">
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-slate-100 border border-slate-200 text-slate-700 flex items-center justify-center shrink-0">
+                  <QrCode className="w-4 h-4" />
+                </div>
+                <div>
+                  <h4 className="text-sm font-bold text-slate-900">
+                    Encrypted Offline QR
+                  </h4>
+                  <p className="text-[11px] text-slate-500">
+                    Zero-Network Failsafe
+                  </p>
+                </div>
+              </div>
+              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 border border-slate-200">
+                {qrState ? 'Ready' : channelState?.qrStatus || 'Standby'}
+              </span>
+            </div>
+
+            {qrState ? (
+              <div className="flex flex-col items-center gap-2 rounded-xl border border-slate-200 bg-slate-50/70 p-3">
+                <img
+                  src={qrState.qrResult.qrDataUrl}
+                  alt={`Encrypted QR for ${qrState.handover.patientId}`}
+                  className="w-32 h-32 object-contain rounded-lg bg-white p-1.5 border border-slate-200"
+                />
+                <div className="flex items-center gap-1 text-[11px] text-slate-600 font-medium text-center">
+                  <Lock className="w-3 h-3 text-teal-600 shrink-0" />
+                  <span>Encrypted — Only readable by F2R Hospital ED</span>
+                </div>
+              </div>
+            ) : (
+              <div className="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-slate-200 bg-slate-50/60 p-6 text-center">
+                <QrCode className="w-8 h-8 text-slate-300" />
+                <p className="text-[11px] text-slate-500">
+                  Click <strong>Send &amp; Generate QR</strong> in Card 1 to create an encrypted offline handover QR.
+                </p>
+              </div>
+            )}
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
-            <label className="space-y-1">
-              <span className="text-[11px] font-semibold text-slate-700 block">Distance</span>
-              <select
-                value={radioCfg.distanceKm}
-                onChange={(e) =>
-                  handleRadioConfigPatch({ distanceKm: Number(e.target.value) as 1 | 3 | 5 })
-                }
-                className="w-full h-8 rounded-lg border border-slate-300 bg-white px-2 text-xs"
-              >
-                <option value={1}>1 km</option>
-                <option value={3}>3 km</option>
-                <option value={5}>5 km</option>
-              </select>
-            </label>
-
-            <label className="space-y-1">
-              <span className="text-[11px] font-semibold text-slate-700 block">
-                Signal ({radioCfg.signalStrengthPct}%)
-              </span>
-              <input
-                type="range"
-                min={10}
-                max={100}
-                value={radioCfg.signalStrengthPct}
-                onChange={(e) =>
-                  handleRadioConfigPatch({ signalStrengthPct: Number(e.target.value) })
-                }
-                className="w-full"
-              />
-            </label>
-
-            <label className="space-y-1">
-              <span className="text-[11px] font-semibold text-slate-700 block">
-                Packet Loss ({radioCfg.packetLossPct}%)
-              </span>
-              <input
-                type="range"
-                min={0}
-                max={100}
-                step={10}
-                value={radioCfg.packetLossPct}
-                onChange={(e) =>
-                  handleRadioConfigPatch({ packetLossPct: Number(e.target.value) })
-                }
-                className="w-full"
-              />
-            </label>
-
-            <label className="inline-flex items-center gap-1.5 cursor-pointer pt-5">
-              <input
-                type="checkbox"
-                checked={radioCfg.receiverUnavailable}
-                onChange={(e) =>
-                  handleRadioConfigPatch({ receiverUnavailable: e.target.checked })
-                }
-              />
-              <span>Receiver Unavailable</span>
-            </label>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={!qrState}
+              onClick={handleDownloadQR}
+              className="flex-1 inline-flex items-center justify-center gap-1.5 h-10 px-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 disabled:opacity-45"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Download QR</span>
+            </button>
+            <button
+              type="button"
+              disabled={!qrState}
+              onClick={() => setShowQrModal(true)}
+              className="flex-1 inline-flex items-center justify-center gap-1.5 h-10 px-3 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold disabled:opacity-45"
+            >
+              <Maximize2 className="w-3.5 h-3.5" />
+              <span>Fullscreen QR</span>
+            </button>
           </div>
         </div>
-      )}
+      </div>
 
       {showQrModal && qrState && (
         <PatientQRModal

@@ -287,3 +287,21 @@ export async function receiveAndSyncPacket(
   localStorage.setItem(RECORDS_KEY, JSON.stringify(records));
   return existing;
 }
+
+/** Read-only helper for UI ciphertext inspection without altering encryption logic. */
+export function peekOutboxPacket(): string | null {
+  try {
+    return localStorage.getItem(OUTBOX_KEY);
+  } catch {
+    return null;
+  }
+}
+
+/** Read-only helper for UI display of decrypted Tier 1 ED records. */
+export function loadEdTier1Records(): EdHandoverRecord[] {
+  try {
+    return Object.values(loadRecords());
+  } catch {
+    return [];
+  }
+}

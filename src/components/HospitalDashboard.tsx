@@ -1,9 +1,8 @@
 import React, { useState, useEffect, useRef } from "react";
 import {
-  Activity,
-  Archive,
-  Bell,
-  BellOff,
+  ChevronUp,
+  Lock,
+  ShieldCheck,
   CheckCircle2,
   ChevronDown,
   Clock,
@@ -16,10 +15,13 @@ import {
   RefreshCw,
   Search,
   ShieldAlert,
-  Radio,
   UserRound,
   HeartPulse,
   X,
+  Activity,
+  Archive,
+  Bell,
+  BellOff,
 } from "lucide-react";
 import type {
   AuthenticatedClinician,
@@ -68,7 +70,6 @@ import {
   syncPendingInternetHandoversForED,
 } from '../lib/internetTransfer';
 import {
-  acknowledgeRadioAlertInED,
   BroadcastChannelRadioTransport,
   receiveSimulatedRadioAlertInED,
   syncPendingRadioAlertsForED,
@@ -79,7 +80,12 @@ import { EDQRScannerPanel } from './EDQRScannerPanel';
 import { DeviceAuthorizationNotice } from './DeviceAuthorizationNotice';
 import { AcousticRxPanel } from './AcousticRxPanel';
 
-import { receiveAndSyncPacket } from '../codebook/bridge';
+import {
+  loadEdTier1Records,
+  peekOutboxPacket,
+  receiveAndSyncPacket,
+  type EdHandoverRecord,
+} from '../codebook/bridge';
 
 interface HandoverExportMenuProps {
   id: string;
@@ -280,7 +286,6 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
   const [showDetails, setShowDetails] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [currentTime, setCurrentTime] = useState(() => new Date());
-  const [selectedGroupKey, setSelectedGroupKey] = useState<string | null>(null);
   const [handovers, setHandovers] = useState<UnifiedClinicalHandoverRecord[]>([]);
   const [incomingEncounters, setIncomingEncounters] = useState<HospitalIncomingEncounter[]>([]);
   const [hospitalRecords, setHospitalRecords] = useState<HospitalAcceptedRecord[]>([]);
@@ -288,6 +293,11 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
   const [selectedHospitalDoc, setSelectedHospitalDoc] = useState<HospitalAcceptedRecord | null>(null);
   const [selectedIncomingDoc, setSelectedIncomingDoc] = useState<HospitalIncomingEncounter | null>(null);
   const [alertClinicalProfile, setAlertClinicalProfile] = useState<PatientClinicalProfile | null>(null);
+  const [tier1Ciphertext, setTier1Ciphertext] = useState<string | null>(() => peekOutboxPacket());
+  const [tier1Decrypted, setTier1Decrypted] = useState<EdHandoverRecord[]>(() => loadEdTier1Records());
+  const [tier1Error, setTier1Error] = useState<string | null>(null);
+  const [showTier1Cipher, setShowTier1Cipher] = useState(false);
+  const [showArchive, setShowArchive] = useState(false);
 
   const audioContextRef = useRef<AudioContext | null>(null);
   const soundEnabledRef = useRef(soundEnabled);
@@ -436,8 +446,6 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
     ? [activeAlertRecord]
     : [];
 
-  const groupedLogs = groupRecordsByBatch(records);
-
   const missingAlertRecords = activeAlertRecords.filter(
     (ar) =>
       !records.some(
@@ -486,33 +494,6 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
     }
 
     await refreshRecords();
-  };
-
-  const handleReconcileLogGroup = async (group: GroupedLogEntry) => {
-    try {
-      await reconcileRecordGroup(
-        group.items,
-        `${DEFAULT_ED_ACTOR.displayName} · Trauma Bay 1`
-      );
-      const alertMatchesGroup = Boolean(
-        currentAlert &&
-          ((group.captureGroupId && currentAlert.captureGroupId === group.captureGroupId) ||
-            activeAlertRecords.some((ar) =>
-              group.items.some(
-                (gi) => gi.id === ar.id || (gi.eventId && gi.eventId === ar.eventId)
-              )
-            ))
-      );
-      if (alertMatchesGroup && currentAlert) {
-        acknowledgeEvent(currentAlert.id);
-        setCurrentAlert(null);
-        setIsFlashing(false);
-        onAcknowledgeAlert?.();
-      }
-      await refreshRecords();
-    } catch (e) {
-      console.warn('Failed reconciling treatment batch:', e);
-    }
   };
 
   const handleReconcileScannedHandover = async (
@@ -567,13 +548,30 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
   };
 
   const handleDecryptTier1 = async () => {
+    setTier1Error(null);
     try {
       const rec = await receiveAndSyncPacket();
       console.log("Decrypted ED Tier 1 Record:", rec);
+      setTier1Decrypted(loadEdTier1Records());
+      setTier1Ciphertext(peekOutboxPacket());
     } catch (err) {
+      setTier1Error(err instanceof Error ? err.message : "No encrypted packet available to decrypt.");
       console.error("Tier 1 decrypt failed:", err);
     }
   };
+
+  useEffect(() => {
+    const syncTier1 = () => {
+      setTier1Ciphertext(peekOutboxPacket());
+      setTier1Decrypted(loadEdTier1Records());
+    };
+    const id = window.setInterval(syncTier1, 2500);
+    window.addEventListener("storage", syncTier1);
+    return () => {
+      window.clearInterval(id);
+      window.removeEventListener("storage", syncTier1);
+    };
+  }, []);
 
   return (
     <div className="bg-[#06090F] text-slate-100 min-h-[calc(100vh-3.5rem)] sm:min-h-[calc(100vh-4rem)] pb-28 font-sans telemetry-grid select-text print:bg-white print:text-slate-900 print:min-h-0 print:pb-0">
@@ -587,8 +585,8 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
             </span>
             <div>
               <div className="flex items-center gap-2 flex-wrap">
-                <span className="font-display text-xs sm:text-sm font-bold tracking-wide text-emerald-300 uppercase">
-                  Trauma Bay 1 · ED Receiving
+                <span className="font-display text-xs sm:text-sm font-bold tracking-wide text-emerald-300">
+                  Trauma Bay 1 · Receiving
                 </span>
                 <span className="hidden xs:inline-flex bg-emerald-500/10 text-emerald-300 border border-emerald-500/30 text-[10px] font-semibold px-2 py-0.5 rounded-full">
                   Active
@@ -643,16 +641,6 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
               title="Refresh Handover Board"
             >
               <RefreshCw className="w-4 h-4" />
-            </button>
-
-            {/* Decrypt Latest Tier 1 Packet */}
-            <button
-              id="btn-decrypt-tier1"
-              onClick={handleDecryptTier1}
-              className="px-3 py-1.5 rounded-xl text-xs font-bold bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25 border border-emerald-500/40 transition-all min-h-[36px] active:scale-95"
-              title="Decrypt latest encrypted Tier 1 packet"
-            >
-              Decrypt Tier 1
             </button>
 
             {/* Discreet Sample Handover Overflow Menu (Hidden clutter) */}
@@ -1194,284 +1182,137 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
               </div>
             </div>
           </section>
-        ) : (
-          /* Clean Clinical Standby State */
-          <div className="ed-panel rounded-3xl p-8 sm:p-14 text-center space-y-5 select-text relative overflow-hidden print:hidden">
-            <div className="relative w-20 h-20 mx-auto flex items-center justify-center">
-              <span className="absolute inset-0 rounded-full border border-teal-500/25 animate-ping" />
-              <span className="absolute inset-2 rounded-full border border-teal-400/20" />
-              <div className="relative w-14 h-14 rounded-2xl bg-teal-500/10 border border-teal-400/30 flex items-center justify-center text-teal-300 shadow-[0_0_24px_rgba(20,184,166,0.2)]">
-                <Radio className="w-7 h-7" />
+        ) : null}
+
+        {/* ZONE 1 — 3-CHANNEL HANDOVER RECEIVERS */}
+        <div className="space-y-4 print:hidden">
+          <div className="flex items-center gap-2 px-1">
+            <span className="inline-flex items-center justify-center w-5 h-5 rounded-full bg-teal-500/20 text-teal-300 border border-teal-500/40 text-[10px] font-bold">
+              1
+            </span>
+            <h2 className="text-xs font-bold uppercase tracking-wider text-slate-300">
+              Handover Receivers
+            </h2>
+          </div>
+
+          {/* 1A. Encrypted Codebook Receiver (Network) */}
+          <section
+            id="ed-codebook-receiver-card"
+            className="ed-panel rounded-3xl p-4 sm:p-5 space-y-3 border border-emerald-500/25"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 flex items-center justify-center shrink-0">
+                  <ShieldCheck className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="font-display text-sm sm:text-base font-bold text-white">
+                    Encrypted Codebook Receiver
+                  </h3>
+                  <p className="text-xs text-slate-400">
+                    {tier1Decrypted.length > 0 && !tier1Ciphertext
+                      ? 'Decrypted & Loaded'
+                      : tier1Ciphertext
+                      ? `Encrypted Packet Waiting · ${tier1Ciphertext.length} bytes`
+                      : 'Waiting for an encrypted handover packet'}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                {tier1Ciphertext && (
+                  <button
+                    type="button"
+                    onClick={() => setShowTier1Cipher((v) => !v)}
+                    className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.1] text-xs font-semibold text-slate-300 min-h-[38px]"
+                  >
+                    <Lock className="w-3.5 h-3.5 text-teal-300" />
+                    <span>{showTier1Cipher ? 'Hide Ciphertext' : 'Inspect Packet'}</span>
+                    {showTier1Cipher ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                  </button>
+                )}
+
+                <button
+                  id="btn-decrypt-tier1"
+                  type="button"
+                  onClick={handleDecryptTier1}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-gradient-to-r from-emerald-400 to-teal-400 hover:from-emerald-300 hover:to-teal-300 text-slate-950 text-xs font-bold shadow-sm min-h-[38px] active:scale-95 transition-all"
+                >
+                  <ShieldCheck className="w-4 h-4" />
+                  <span>Decrypt &amp; Load Record</span>
+                </button>
               </div>
             </div>
-            <div>
-              <h3 className="font-display text-base sm:text-lg font-bold text-slate-100 tracking-tight select-text">
-                Trauma Bay 1 Ready
-              </h3>
-              <p className="text-xs sm:text-sm text-slate-400 max-w-md mx-auto mt-1.5 leading-relaxed select-text">
-                Treatments logged by inbound paramedic crews will appear here
-                automatically prior to ambulance arrival.
-              </p>
-            </div>
-            <div className="pt-1 flex items-center justify-center">
-              <span className="inline-flex items-center gap-2 text-xs font-semibold text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 px-3.5 py-1.5 rounded-full">
-                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
-                Monitoring Active · Standing By
-              </span>
-            </div>
-          </div>
-        )}
 
-        {/* INCOMING PATIENT ALERTS & PRE-ARRIVAL ENCOUNTERS (INTERNET / SIMULATED RADIO / QR) */}
-        <section
-          id="ed-incoming-encounters-section"
-          className="ed-panel rounded-3xl p-4 sm:p-7 space-y-4 select-text border border-cyan-500/25 print:hidden"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] pb-3.5">
-            <div>
-              <h3 className="font-display text-sm sm:text-base font-bold text-white tracking-wide uppercase flex items-center gap-2">
-                <Radio className="w-4 h-4 text-cyan-400" />
-                <span>A &amp; B. Incoming Patient Alerts &amp; Full Records Received</span>
-              </h3>
-              <p className="text-xs text-slate-400">
-                Real-time pre-arrival tracking across Internet, Simulated Radio, and Encrypted QR channels.
-              </p>
-            </div>
-            <span className="text-xs bg-cyan-500/15 text-cyan-300 font-bold tabular-nums px-2.5 py-0.5 rounded-full border border-cyan-500/30">
-              {incomingEncounters.length} Encounter{incomingEncounters.length === 1 ? '' : 's'}
-            </span>
-          </div>
-
-          {incomingEncounters.length === 0 ? (
-            <div className="py-6 text-center text-xs text-slate-400">
-              No pre-arrival alerts or three-channel handovers received yet.
-            </div>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs text-slate-200">
-                <thead className="bg-white/[0.03] text-[10px] uppercase tracking-wider text-slate-400 border-b border-white/[0.08]">
-                  <tr>
-                    <th className="py-2.5 px-3">Patient Ref</th>
-                    <th className="py-2.5 px-3">Encounter ID</th>
-                    <th className="py-2.5 px-3">Priority / ETA</th>
-                    <th className="py-2.5 px-3">Vitals</th>
-                    <th className="py-2.5 px-3">Channel</th>
-                    <th className="py-2.5 px-3">Status</th>
-                    <th className="py-2.5 px-3 text-right">Actions</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-white/[0.06]">
-                  {incomingEncounters.map((enc) => (
-                    <tr key={enc.encounterId} className="hover:bg-white/[0.02]">
-                      <td className="py-2.5 px-3 font-mono font-bold text-white">
-                        {enc.patientRef}
-                      </td>
-                      <td className="py-2.5 px-3 font-mono text-teal-300">
-                        {enc.encounterId}
-                      </td>
-                      <td className="py-2.5 px-3">
-                        <span
-                          className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
-                            enc.priority === 'CRITICAL'
-                              ? 'bg-rose-500/20 text-rose-300 border-rose-500/40'
-                              : enc.priority === 'URGENT'
-                              ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
-                              : 'bg-sky-500/20 text-sky-300 border-sky-500/40'
-                          }`}
-                        >
-                          {enc.priority}
-                        </span>
-                        {enc.eta && (
-                          <span className="ml-1.5 text-[11px] text-slate-400">
-                            ETA {enc.eta}
-                          </span>
-                        )}
-                      </td>
-                      <td className="py-2.5 px-3 font-mono text-[11px] text-slate-300">
-                        {enc.essentialVitals
-                          ? [
-                              enc.essentialVitals.bp ? `BP ${enc.essentialVitals.bp}` : '',
-                              enc.essentialVitals.hr !== undefined
-                                ? `HR ${enc.essentialVitals.hr}`
-                                : '',
-                              enc.essentialVitals.o2 !== undefined
-                                ? `O2 ${enc.essentialVitals.o2}%`
-                                : '',
-                              enc.essentialVitals.gcs !== undefined
-                                ? `GCS ${enc.essentialVitals.gcs}`
-                                : '',
-                            ]
-                              .filter(Boolean)
-                              .join(' · ') || '—'
-                          : '—'}
-                      </td>
-                      <td className="py-2.5 px-3">
-                        <span className="uppercase text-[10px] font-bold px-2 py-0.5 rounded bg-white/[0.06] text-slate-200 border border-white/[0.1]">
-                          {enc.receivedThrough === 'radio'
-                            ? 'Simulated Radio'
-                            : enc.receivedThrough === 'internet'
-                            ? 'Internet'
-                            : 'Encrypted QR'}
-                        </span>
-                        <div className="text-[10px] text-slate-500 mt-0.5 font-mono">
-                          {new Date(enc.receivedAt).toLocaleTimeString()}
-                        </div>
-                      </td>
-                      <td className="py-2.5 px-3 space-y-1">
-                        {(() => {
-                          const alertStatusLabel =
-                            enc.alertStatus ??
-                            (enc.alertAcknowledged || enc.acknowledgedAt
-                              ? 'Acknowledged'
-                              : enc.alertReceived
-                                ? 'Received'
-                                : 'Pending');
-                          const fullRecordStatusLabel =
-                            enc.fullRecordStatus ??
-                            (enc.fullRecordReceived || enc.fullRecordHandover
-                              ? 'Received'
-                              : enc.status === 'TRANSFER_FAILED'
-                                ? 'Failed'
-                                : 'Pending');
-                          const acceptanceStatusLabel =
-                            enc.hospitalAcceptanceStatus ??
-                            (enc.reconciled
-                              ? 'Reconciled'
-                              : enc.hospitalAccepted
-                                ? 'Accepted'
-                                : enc.fullRecordHandover
-                                  ? 'Under review'
-                                  : 'Awaiting review');
-                          return (
-                            <>
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <span
-                                  className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
-                                    enc.status === 'TRANSFER_FAILED' || fullRecordStatusLabel === 'Failed'
-                                      ? 'bg-rose-500/20 text-rose-300 border-rose-500/40'
-                                      : enc.reconciled
-                                      ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
-                                      : 'bg-teal-500/15 text-teal-200 border-teal-500/30'
-                                  }`}
-                                >
-                                  {enc.reconciled
-                                    ? 'Reconciled'
-                                    : enc.hospitalAccepted
-                                    ? 'Accepted'
-                                    : enc.fullRecordReceived || enc.fullRecordHandover
-                                    ? 'Record: Received and verified'
-                                    : fullRecordStatusLabel === 'Failed'
-                                    ? 'Record: Could not be verified'
-                                    : enc.alertAcknowledged || enc.acknowledgedAt
-                                    ? 'Alert Acknowledged'
-                                    : 'Record: Pending'}
-                                </span>
-                              </div>
-                              <div className="text-[10px] text-slate-300 space-y-0.5">
-                                <div>
-                                  Alert: <span className="font-semibold text-slate-100">{alertStatusLabel}</span> · Full Record:{' '}
-                                  <span
-                                    className={`font-semibold ${
-                                      fullRecordStatusLabel === 'Failed'
-                                        ? 'text-rose-300'
-                                        : fullRecordStatusLabel === 'Received' ||
-                                            fullRecordStatusLabel === 'Verified'
-                                          ? 'text-emerald-300'
-                                          : 'text-amber-300'
-                                    }`}
-                                  >
-                                    {fullRecordStatusLabel}
-                                  </span>
-                                </div>
-                                <div>
-                                  Decryption:{' '}
-                                  <span
-                                    className={`font-semibold ${
-                                      enc.decryptionVerified
-                                        ? 'text-emerald-300'
-                                        : fullRecordStatusLabel === 'Failed'
-                                          ? 'text-rose-300'
-                                          : 'text-slate-400'
-                                    }`}
-                                  >
-                                    {enc.decryptionVerified
-                                      ? 'Verified'
-                                      : fullRecordStatusLabel === 'Failed'
-                                        ? 'Failed'
-                                        : 'Pending'}
-                                  </span>{' '}
-                                  · Acceptance:{' '}
-                                  <span className="font-semibold text-slate-100">
-                                    {acceptanceStatusLabel}
-                                  </span>
-                                </div>
-                                {enc.decryptionError && (
-                                  <div className="text-rose-300 font-semibold">
-                                    {enc.decryptionError}
-                                  </div>
-                                )}
-                                {!enc.fullRecordHandover && enc.receivedThrough === 'radio' && (
-                                  <div className="text-amber-300 font-semibold">
-                                    Incoming patient alert received — complete clinical record pending.
-                                  </div>
-                                )}
-                              </div>
-                            </>
-                          );
-                        })()}
-                      </td>
-                      <td className="py-2.5 px-3 text-right space-x-1.5">
-                        {!enc.acknowledgedAt && (
-                          <button
-                            id={`btn-ack-incoming-${enc.encounterId}`}
-                            type="button"
-                            onClick={async () => {
-                              const actorLabel = `${DEFAULT_ED_ACTOR.displayName} · Trauma Bay 1`;
-                              if (enc.channelsUsed.includes('internet')) {
-                                await acknowledgeInternetHandover(enc.encounterId, actorLabel);
-                              }
-                              if (enc.channelsUsed.includes('radio')) {
-                                await acknowledgeRadioAlertInED(enc.encounterId, actorLabel);
-                              }
-                              await acknowledgeIncomingEncounterInED(enc.encounterId, actorLabel);
-                              await refreshRecords();
-                            }}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-400/40 text-[11px] font-bold"
-                          >
-                            Acknowledge Alert
-                          </button>
-                        )}
-                        {enc.fullRecordHandover && (
-                          <button
-                            id={`btn-review-incoming-${enc.encounterId}`}
-                            type="button"
-                            onClick={() => setSelectedIncomingDoc(enc)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-teal-500/20 hover:bg-teal-500/30 text-teal-200 border border-teal-400/40 text-[11px] font-bold"
-                          >
-                            <Eye className="w-3.5 h-3.5" />
-                            <span>Review Handover</span>
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-
-          <DeviceAuthorizationNotice
-            theme="dark"
-            hasCredentialMismatch={incomingEncounters.some(
-              (e) => e.fullRecordStatus === 'Failed' || Boolean(e.decryptionError)
+            {showTier1Cipher && tier1Ciphertext && (
+              <pre className="rounded-xl bg-[#04070D] border border-white/[0.08] text-emerald-300 text-[10px] font-mono p-3 overflow-x-auto break-all whitespace-pre-wrap max-h-24">
+                {tier1Ciphertext}
+              </pre>
             )}
-          />
-        </section>
 
-        {/* REAL ACOUSTIC MODEM (GGWAVE) RX ONLY */}
-        <section className="print:hidden">
+            {tier1Error && (
+              <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 px-3 py-2 text-xs text-amber-200">
+                {tier1Error}
+              </div>
+            )}
+
+            {tier1Decrypted.length > 0 && (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-1">
+                {tier1Decrypted.map((rec) => (
+                  <div
+                    key={rec.patientKey}
+                    className="rounded-xl bg-[#04070D] border border-emerald-500/25 p-3 text-xs space-y-1.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono font-bold text-white">
+                        {rec.patientKey} · {rec.respondingUnit}
+                      </span>
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                        Decrypted &amp; Loaded
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 text-slate-200">
+                      <span className="font-bold text-teal-300">{rec.drugName}</span>
+                      {rec.doseDisplay && (
+                        <span className="font-mono text-sky-300">{rec.doseDisplay}</span>
+                      )}
+                      {rec.routeDisplay && (
+                        <span className="uppercase text-[11px] text-violet-300">
+                          {rec.routeDisplay}
+                        </span>
+                      )}
+                      {rec.indicationDisplay && (
+                        <span className="text-slate-400">· For {rec.indicationDisplay}</span>
+                      )}
+                    </div>
+                    {rec.allergyAlert && (
+                      <div className="text-[11px] font-semibold text-rose-300">
+                        Allergy Alert: {rec.allergyAlert}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <DeviceAuthorizationNotice
+              theme="dark"
+              hasCredentialMismatch={incomingEncounters.some(
+                (e) => e.fullRecordStatus === 'Failed' || Boolean(e.decryptionError)
+              )}
+            />
+          </section>
+
+          {/* 1B. Acoustic Radio Receiver (VHF) — Untouched backend/decoding */}
           <AcousticRxPanel />
-        </section>
+
+          {/* 1C. Encrypted Patient QR Receiver */}
+          <EDQRScannerPanel
+            actor={edActor}
+            onScannedIntoHub={() => void refreshRecords()}
+            onReconcileScannedHandover={handleReconcileScannedHandover}
+          />
+        </div>
 
         {/* Modal to Review & Accept Incoming Full Record Handover */}
         {selectedIncomingDoc && selectedIncomingDoc.fullRecordHandover && (
@@ -1537,136 +1378,345 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
           </div>
         )}
 
-        {/* DEDICATED SECTION: SCAN PATIENT QR (ED VIEW — SCAN ONLY) */}
-        <EDQRScannerPanel
-          actor={edActor}
-          onScannedIntoHub={() => void refreshRecords()}
-          onReconcileScannedHandover={handleReconcileScannedHandover}
-        />
-
-        {/* RECEIVED STRUCTURED HANDOVERS (ACCEPT & RECONCILE — NO QR GENERATION IN ED) */}
-        {handovers.length > 0 && (
-          <section
-            id="ed-received-handovers-section"
-            className="ed-panel rounded-3xl p-4 sm:p-7 space-y-4 select-text border border-white/[0.08] print:hidden"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] pb-3.5">
-              <div>
-                <h3 className="font-display text-sm sm:text-base font-bold text-white tracking-wide uppercase">
-                  RECEIVED STRUCTURED HANDOVERS
-                </h3>
-                <p className="text-xs text-slate-400">
-                  Review incoming paramedic handovers and complete Accept &amp;
-                  Reconcile.
-                </p>
-              </div>
-              <span className="text-xs bg-teal-500/15 text-teal-300 font-bold tabular-nums px-2.5 py-0.5 rounded-full border border-teal-500/30">
-                {handovers.length} Handover{handovers.length === 1 ? "" : "s"}
+        {/* ZONE 2 — ACTIVE INCOMING PATIENT HANDOVERS (UNIFIED BOARD) */}
+        <section
+          id="ed-incoming-encounters-section"
+          className="space-y-3.5 select-text print:hidden"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+            <div className="flex items-center gap-2">
+              <span className="inline-flex items-center justify-center w-5 h-5 rounded-full bg-teal-500/20 text-teal-300 border border-teal-500/40 text-[10px] font-bold">
+                2
               </span>
+              <h2 className="text-xs font-bold uppercase tracking-wider text-slate-300">
+                Active Incoming Patient Handovers
+              </h2>
             </div>
+            <span className="text-[11px] font-semibold bg-cyan-500/15 text-cyan-300 px-2.5 py-0.5 rounded-full border border-cyan-500/30">
+              {(() => {
+                const count = new Set([
+                  ...handovers.map((h) => h.encounterId),
+                  ...incomingEncounters.map((e) => e.encounterId),
+                  ...exportableRecords.map((r) => r.encounterId || r.patientId || 'unassigned'),
+                ]).size;
+                return `${count} Patient${count === 1 ? '' : 's'}`;
+              })()}
+            </span>
+          </div>
 
-            <div className="space-y-3">
-              {handovers.map((h) => {
-                const isReconciled = h.edReconciled;
-                return (
+          {(() => {
+            interface UnifiedCardItem {
+              key: string;
+              patientId: string;
+              encounterId: string;
+              patientName: string;
+              chiefComplaint: string;
+              channelLabel: string;
+              isReconciled: boolean;
+              vitalsLine: string;
+              treatments: ConfirmedRecord[];
+              handover?: UnifiedClinicalHandoverRecord;
+              incomingEnc?: HospitalIncomingEncounter;
+            }
+
+            const cardMap = new Map<string, UnifiedCardItem>();
+
+            for (const h of handovers) {
+              const latestV = h.clinicalProfile.vitals[0];
+              const vitalsLine = latestV
+                ? [
+                    latestV.bloodPressureSystolic || latestV.bloodPressureDiastolic
+                      ? `BP ${latestV.bloodPressureSystolic ?? '--'}/${latestV.bloodPressureDiastolic ?? '--'}`
+                      : '',
+                    latestV.heartRate !== null && latestV.heartRate !== undefined
+                      ? `HR ${latestV.heartRate}`
+                      : '',
+                    latestV.spo2 !== null && latestV.spo2 !== undefined
+                      ? `SpO2 ${latestV.spo2}%`
+                      : '',
+                    latestV.gcs !== null && latestV.gcs !== undefined
+                      ? `GCS ${latestV.gcs}`
+                      : '',
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')
+                : '';
+
+              const encMatch = incomingEncounters.find((e) => e.encounterId === h.encounterId);
+              const ch =
+                encMatch?.receivedThrough === 'radio'
+                  ? 'VHF Radio'
+                  : encMatch?.receivedThrough === 'qr'
+                  ? 'Encrypted QR'
+                  : 'Network';
+
+              cardMap.set(h.encounterId, {
+                key: h.encounterId,
+                patientId: h.patientId,
+                encounterId: h.encounterId,
+                patientName: displayOrUnknown(
+                  h.clinicalProfile.identification.fullName,
+                  h.clinicalProfile.identification.identificationStatus === 'Unidentified'
+                    ? 'Unknown (Unidentified)'
+                    : 'Unknown'
+                ),
+                chiefComplaint: displayOrUnknown(h.clinicalProfile.emergency.chiefComplaint),
+                channelLabel: ch,
+                isReconciled: Boolean(h.edReconciled || encMatch?.reconciled),
+                vitalsLine,
+                treatments: sortRecordsByHLC(h.verifiedRecords || [], 'asc'),
+                handover: h,
+                incomingEnc: encMatch,
+              });
+            }
+
+            for (const enc of incomingEncounters) {
+              if (cardMap.has(enc.encounterId)) continue;
+              const v = enc.essentialVitals;
+              const vitalsLine = v
+                ? [
+                    v.bp ? `BP ${v.bp}` : '',
+                    v.hr !== undefined ? `HR ${v.hr}` : '',
+                    v.o2 !== undefined ? `SpO2 ${v.o2}%` : '',
+                    v.gcs !== undefined ? `GCS ${v.gcs}` : '',
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')
+                : '';
+              cardMap.set(enc.encounterId, {
+                key: enc.encounterId,
+                patientId: enc.patientId || enc.patientRef,
+                encounterId: enc.encounterId,
+                patientName: enc.fullRecordHandover?.clinicalProfile.identification.fullName || enc.patientRef,
+                chiefComplaint: enc.fullRecordHandover?.clinicalProfile.emergency.chiefComplaint || 'Pending full details',
+                channelLabel:
+                  enc.receivedThrough === 'radio'
+                    ? 'VHF Radio'
+                    : enc.receivedThrough === 'qr'
+                    ? 'Encrypted QR'
+                    : 'Network',
+                isReconciled: Boolean(enc.reconciled),
+                vitalsLine,
+                treatments: sortRecordsByHLC(enc.fullRecordHandover?.verifiedRecords || [], 'asc'),
+                handover: enc.fullRecordHandover,
+                incomingEnc: enc,
+              });
+            }
+
+            // Include any logged shift entries not already represented by a handover/encounter
+            for (const rec of exportableRecords) {
+              const key = rec.encounterId || rec.patientId || 'unassigned';
+              const existing = cardMap.get(key);
+              if (existing) {
+                if (!existing.treatments.some((t) => t.id === rec.id)) {
+                  existing.treatments = sortRecordsByHLC([...existing.treatments, rec], 'asc');
+                }
+              } else {
+                const pt = patients.find((p) => p.id === rec.patientId);
+                cardMap.set(key, {
+                  key,
+                  patientId: rec.patientId || 'PAT',
+                  encounterId: rec.encounterId || pt?.encounterId || 'LIVE',
+                  patientName: rec.patientLabel || pt?.label || 'Active Patient',
+                  chiefComplaint: rec.reason || 'Prehospital Care',
+                  channelLabel: 'Network',
+                  isReconciled: Boolean(rec.edReconciled ?? rec.isReconciled),
+                  vitalsLine: '',
+                  treatments: [rec],
+                });
+              }
+            }
+
+            const items = Array.from(cardMap.values());
+
+            if (items.length === 0) {
+              return (
+                <div className="ed-panel rounded-2xl p-6 text-center text-xs text-slate-400 border border-white/[0.08]">
+                  No incoming patient handovers yet. Received records from Network, VHF Radio, or Encrypted QR will appear here with full treatment details.
+                </div>
+              );
+            }
+
+            return (
+              <div className="space-y-3.5">
+                {items.map((card) => (
                   <div
-                    key={h.handoverId}
-                    className="bg-black/40 border border-white/[0.08] rounded-2xl p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+                    key={card.key}
+                    className="ed-panel rounded-3xl p-4 sm:p-5 border border-white/[0.1] space-y-3.5 select-text"
                   >
-                    <div className="space-y-1.5">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-mono text-xs font-bold bg-white/[0.08] text-white px-2.5 py-0.5 rounded-full">
-                          {h.patientId}
-                        </span>
-                        <span className="font-mono text-xs font-semibold text-teal-300">
-                          {h.incidentId}
-                        </span>
-                        <span className="text-sm font-bold text-slate-100">
-                          {displayOrUnknown(
-                            h.clinicalProfile.identification.fullName,
-                            h.clinicalProfile.identification
-                              .identificationStatus === "Unidentified"
-                              ? "Unknown (Unidentified)"
-                              : "Unknown",
+                    {/* Patient Card Header */}
+                    <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-white/[0.08] pb-3">
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono text-xs font-bold bg-white/[0.08] text-white px-2.5 py-0.5 rounded-full">
+                            {card.patientId}
+                          </span>
+                          <span className="font-mono text-xs text-teal-300">
+                            {card.encounterId}
+                          </span>
+                          <span className="font-display text-sm sm:text-base font-bold text-white">
+                            {card.patientName}
+                          </span>
+                          <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-full bg-white/[0.06] text-slate-200 border border-white/[0.12]">
+                            {card.channelLabel}
+                          </span>
+                          {card.isReconciled ? (
+                            <span className="text-[11px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/35 px-2.5 py-0.5 rounded-full">
+                              ✓ ED Reconciled
+                            </span>
+                          ) : (
+                            <span className="text-[11px] font-bold bg-amber-500/15 text-amber-300 border border-amber-500/35 px-2.5 py-0.5 rounded-full">
+                              Pending Reconciliation
+                            </span>
                           )}
-                        </span>
-                        {isReconciled ? (
-                          <span className="text-[11px] font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/35 px-2.5 py-0.5 rounded-full">
-                            ✓ {h.status}
+                        </div>
+                        <div className="text-xs text-slate-400 flex flex-wrap gap-x-4 gap-y-1">
+                          <span>
+                            Chief Complaint:{' '}
+                            <strong className="text-slate-100">{card.chiefComplaint}</strong>
                           </span>
-                        ) : (
-                          <span className="text-[11px] font-bold bg-amber-500/15 text-amber-300 border border-amber-500/35 px-2.5 py-0.5 rounded-full">
-                            Pending ED Reconciliation
-                          </span>
+                          {card.vitalsLine && (
+                            <span className="font-mono text-cyan-300">{card.vitalsLine}</span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        {!card.isReconciled && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const actorLabel = `${DEFAULT_ED_ACTOR.displayName} · Trauma Bay 1`;
+                              if (card.handover) {
+                                await acceptAndSaveHospitalRecord(card.handover, actorLabel);
+                              } else if (card.treatments.length > 0) {
+                                await reconcileRecordGroup(card.treatments, actorLabel);
+                              }
+                              if (card.incomingEnc) {
+                                await acknowledgeIncomingEncounterInED(card.encounterId, actorLabel);
+                              }
+                              await refreshRecords();
+                            }}
+                            className="px-4 py-2 rounded-xl bg-gradient-to-r from-teal-400 to-emerald-400 hover:from-teal-300 hover:to-emerald-300 text-slate-950 text-xs font-bold shadow-sm min-h-[36px]"
+                          >
+                            Accept &amp; Reconcile
+                          </button>
+                        )}
+                        {card.treatments.length > 0 && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => handleCopySummary(card.treatments, card.key)}
+                              className="px-3 py-2 text-xs font-semibold text-slate-200 hover:text-white bg-white/[0.06] hover:bg-white/[0.12] rounded-xl border border-white/[0.1] flex items-center gap-1.5 min-h-[36px]"
+                            >
+                              <Copy className="w-3.5 h-3.5 text-teal-400" />
+                              <span>{copiedId === card.key ? 'Copied!' : 'Copy Summary'}</span>
+                            </button>
+                            <HandoverExportMenu
+                              compact
+                              id={`btn-export-card-${card.key}`}
+                              records={card.treatments}
+                              patients={patients}
+                            />
+                          </>
+                        )}
+                        {card.incomingEnc?.fullRecordHandover && (
+                          <button
+                            type="button"
+                            onClick={() => setSelectedIncomingDoc(card.incomingEnc!)}
+                            className="px-3 py-2 text-xs font-semibold text-teal-200 bg-teal-500/15 hover:bg-teal-500/25 border border-teal-500/30 rounded-xl flex items-center gap-1.5 min-h-[36px]"
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                            <span>Full Form</span>
+                          </button>
                         )}
                       </div>
+                    </div>
 
-                      <div className="text-xs text-slate-400 flex flex-wrap gap-x-4 gap-y-1">
-                        <span>
-                          Chief Complaint:{" "}
-                          <strong className="text-slate-200">
-                            {displayOrUnknown(
-                              h.clinicalProfile.emergency.chiefComplaint,
-                            )}
-                          </strong>
-                        </span>
-                        <span>
-                          Vitals:{" "}
-                          <strong className="text-slate-200">
-                            {h.clinicalProfile.vitals.length}
-                          </strong>
-                        </span>
-                        <span>
-                          Treatments:{" "}
-                          <strong className="text-slate-200">
-                            {h.verifiedRecords.length}
-                          </strong>
-                        </span>
+                    {/* Chronological Treatments Table inside the Patient Card */}
+                    {card.treatments.length === 0 ? (
+                      <p className="text-xs text-slate-500 italic">
+                        No medications or procedures logged yet for this encounter.
+                      </p>
+                    ) : (
+                      <div className="overflow-x-auto rounded-2xl border border-white/[0.07] bg-[#04070D]">
+                        <table className="w-full text-left text-xs text-slate-200">
+                          <thead className="bg-white/[0.03] text-[10px] uppercase tracking-wider text-slate-400 border-b border-white/[0.07]">
+                            <tr>
+                              <th className="py-2 px-3">Time</th>
+                              <th className="py-2 px-3">Medication / Procedure</th>
+                              <th className="py-2 px-3">Dose</th>
+                              <th className="py-2 px-3">Route</th>
+                              <th className="py-2 px-3">Indication</th>
+                              <th className="py-2 px-3">Crew Note</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-white/[0.05]">
+                            {card.treatments.map((t) => (
+                              <tr key={t.id} className="hover:bg-white/[0.02]">
+                                <td className="py-2 px-3 font-mono text-teal-300 whitespace-nowrap">
+                                  {formatTimeHHMM(t.administeredAt)}
+                                </td>
+                                <td className="py-2 px-3 font-semibold text-white">
+                                  {formatInterventionDisplay(t)}
+                                </td>
+                                <td className="py-2 px-3 font-mono text-sky-300 whitespace-nowrap">
+                                  {t.isProcedure || t.unit === 'N/A' ? '—' : `${t.dose} ${t.unit}`}
+                                </td>
+                                <td className="py-2 px-3 uppercase text-violet-300 whitespace-nowrap">
+                                  {t.isProcedure || !t.route || t.route === 'N/A' ? '—' : t.route}
+                                </td>
+                                <td className="py-2 px-3 capitalize text-slate-300">
+                                  {t.reason || '—'}
+                                </td>
+                                <td className="py-2 px-3 text-slate-400 italic max-w-[260px]">
+                                  {t.additionalDetails || t.rawText || '—'}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
                       </div>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2">
-                      {!isReconciled && (
-                        <button
-                          id={`btn-reconcile-handover-${h.handoverId}`}
-                          type="button"
-                          onClick={async () => {
-                            await acceptAndSaveHospitalRecord(
-                              h,
-                              `${DEFAULT_ED_ACTOR.displayName} · Trauma Bay 1`
-                            );
-                            await refreshRecords();
-                          }}
-                          className="px-3.5 py-2 rounded-xl bg-gradient-to-r from-teal-400 to-emerald-400 text-slate-950 text-xs font-black uppercase tracking-wide min-h-[40px]"
-                        >
-                          Accept &amp; Reconcile
-                        </button>
-                      )}
-                    </div>
+                    )}
                   </div>
-                );
-              })}
-            </div>
-          </section>
-        )}
+                ))}
+              </div>
+            );
+          })()}
+        </section>
 
-        {/* PERMANENT HOSPITAL ACCEPTED RECORDS ARCHIVE */}
+        {/* ZONE 3 — RECONCILED PATIENTS (COMPACT COLLAPSIBLE ARCHIVE) */}
         <section
           id="ed-permanent-records-section"
-          className="ed-panel rounded-3xl p-4 sm:p-7 space-y-4 select-text border border-emerald-500/20 print:hidden"
+          className="ed-panel rounded-3xl border border-emerald-500/20 overflow-hidden select-text print:hidden"
         >
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-white/[0.08] pb-3.5">
-            <div>
-              <h3 className="font-display text-sm sm:text-base font-bold text-white tracking-wide uppercase flex items-center gap-2">
-                <Archive className="w-4 h-4 text-emerald-400" />
-                <span>F. Previously Accepted Patients (Permanent ED Archive)</span>
-              </h3>
-              <p className="text-xs text-slate-400">
-                Retained indefinitely in local browser storage across refreshes and paramedic shift closures.
-              </p>
+          <button
+            type="button"
+            onClick={() => setShowArchive((v) => !v)}
+            className="w-full px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 hover:bg-white/[0.02] transition-colors text-left"
+          >
+            <div className="flex items-center gap-2.5">
+              <Archive className="w-4 h-4 text-emerald-400" />
+              <span className="font-display text-sm font-bold text-white">
+                Reconciled Patients
+              </span>
+              <span className="text-[11px] font-bold bg-emerald-500/15 text-emerald-300 px-2.5 py-0.5 rounded-full border border-emerald-500/30">
+                {hospitalRecords.length}
+              </span>
             </div>
-            <div className="flex items-center gap-2">
-              <div className="relative">
+            <div className="flex items-center gap-2 text-xs text-slate-400">
+              <span>{showArchive ? 'Hide Archive' : 'View Archive'}</span>
+              {showArchive ? (
+                <ChevronUp className="w-4 h-4" />
+              ) : (
+                <ChevronDown className="w-4 h-4" />
+              )}
+            </div>
+          </button>
+
+          {showArchive && (
+            <div className="px-5 pb-5 pt-2 border-t border-white/[0.08] space-y-3">
+              <div className="relative max-w-sm">
                 <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
                   id="ed-hospital-archive-search"
@@ -1674,86 +1724,83 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                   value={hospitalSearch}
                   onChange={(e) => setHospitalSearch(e.target.value)}
                   placeholder="Search Patient ID, Name, Encounter..."
-                  className="bg-[#06090F] border border-white/[0.12] rounded-xl pl-8 pr-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-teal-400 min-w-[220px]"
+                  className="w-full bg-[#06090F] border border-white/[0.12] rounded-xl pl-8 pr-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-teal-400"
                 />
               </div>
-              <span className="text-xs bg-emerald-500/15 text-emerald-300 font-bold tabular-nums px-2.5 py-1 rounded-full border border-emerald-500/30">
-                {hospitalRecords.length} Stored
-              </span>
+
+              {(() => {
+                const q = hospitalSearch.trim().toLowerCase();
+                const filtered = q
+                  ? hospitalRecords.filter((rec) =>
+                      [
+                        rec.patientId,
+                        rec.encounterId,
+                        rec.patientName,
+                        rec.chiefComplaint,
+                        rec.handoverId,
+                      ].some((v) => v && v.toLowerCase().includes(q))
+                    )
+                  : hospitalRecords;
+
+                if (filtered.length === 0) {
+                  return (
+                    <div className="py-6 text-center text-xs text-slate-400">
+                      {hospitalRecords.length === 0
+                        ? 'No reconciled patients yet.'
+                        : `No reconciled records match "${hospitalSearch}".`}
+                    </div>
+                  );
+                }
+
+                return (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs text-slate-200">
+                      <thead className="bg-white/[0.03] text-[10px] uppercase tracking-wider text-slate-400 border-b border-white/[0.08]">
+                        <tr>
+                          <th className="py-2 px-3">Patient</th>
+                          <th className="py-2 px-3">Encounter</th>
+                          <th className="py-2 px-3">Chief Complaint</th>
+                          <th className="py-2 px-3">Accepted By</th>
+                          <th className="py-2 px-3">Accepted At</th>
+                          <th className="py-2 px-3 text-right">Form</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-white/[0.06]">
+                        {filtered.map((rec) => (
+                          <tr key={rec.handoverId} className="hover:bg-white/[0.02]">
+                            <td className="py-2 px-3">
+                              <div className="font-mono font-bold text-white">{rec.patientId}</div>
+                              <div className="text-[11px] text-slate-400">
+                                {rec.patientName || 'Unknown'}
+                              </div>
+                            </td>
+                            <td className="py-2 px-3 font-mono text-teal-300">{rec.encounterId}</td>
+                            <td className="py-2 px-3 text-slate-200">
+                              {rec.chiefComplaint || 'Not recorded'}
+                            </td>
+                            <td className="py-2 px-3 text-slate-300">{rec.acceptedBy}</td>
+                            <td className="py-2 px-3 font-mono text-[11px] text-slate-400">
+                              {new Date(rec.acceptedAt).toLocaleString()}
+                            </td>
+                            <td className="py-2 px-3 text-right">
+                              <button
+                                type="button"
+                                onClick={() => setSelectedHospitalDoc(rec)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-teal-500/15 hover:bg-teal-500/25 text-teal-200 border border-teal-500/30 text-[11px] font-semibold"
+                              >
+                                <Eye className="w-3.5 h-3.5" />
+                                <span>View</span>
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                );
+              })()}
             </div>
-          </div>
-
-          {(() => {
-            const q = hospitalSearch.trim().toLowerCase();
-            const filtered = q
-              ? hospitalRecords.filter((rec) =>
-                  [
-                    rec.patientId,
-                    rec.encounterId,
-                    rec.patientName,
-                    rec.chiefComplaint,
-                    rec.handoverId,
-                  ].some((v) => v && v.toLowerCase().includes(q))
-                )
-              : hospitalRecords;
-
-            if (filtered.length === 0) {
-              return (
-                <div className="py-8 text-center text-xs text-slate-400">
-                  {hospitalRecords.length === 0
-                    ? 'No accepted hospital records yet. Scan or accept an incoming handover to store it permanently.'
-                    : `No accepted records match "${hospitalSearch}".`}
-                </div>
-              );
-            }
-
-            return (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs text-slate-200">
-                  <thead className="bg-white/[0.03] text-[10px] uppercase tracking-wider text-slate-400 border-b border-white/[0.08]">
-                    <tr>
-                      <th className="py-2.5 px-3">Patient</th>
-                      <th className="py-2.5 px-3">Encounter</th>
-                      <th className="py-2.5 px-3">Chief Complaint</th>
-                      <th className="py-2.5 px-3">Accepted By</th>
-                      <th className="py-2.5 px-3">Accepted At</th>
-                      <th className="py-2.5 px-3 text-right">Official Form</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-white/[0.06]">
-                    {filtered.map((rec) => (
-                      <tr key={rec.handoverId} className="hover:bg-white/[0.02]">
-                        <td className="py-2.5 px-3">
-                          <div className="font-mono font-bold text-white">{rec.patientId}</div>
-                          <div className="text-[11px] text-slate-400">
-                            {rec.patientName || 'Unknown'}
-                          </div>
-                        </td>
-                        <td className="py-2.5 px-3 font-mono text-teal-300">{rec.encounterId}</td>
-                        <td className="py-2.5 px-3 text-slate-200">
-                          {rec.chiefComplaint || 'Not recorded'}
-                        </td>
-                        <td className="py-2.5 px-3 text-slate-300">{rec.acceptedBy}</td>
-                        <td className="py-2.5 px-3 font-mono text-[11px] text-slate-400">
-                          {new Date(rec.acceptedAt).toLocaleString()}
-                        </td>
-                        <td className="py-2.5 px-3 text-right">
-                          <button
-                            type="button"
-                            onClick={() => setSelectedHospitalDoc(rec)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-teal-500/15 hover:bg-teal-500/25 text-teal-200 border border-teal-500/30 text-[11px] font-semibold"
-                          >
-                            <Eye className="w-3.5 h-3.5" />
-                            <span>View Form</span>
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            );
-          })()}
+          )}
         </section>
 
         {/* Modal to View/Print/Download Permanent Accepted Hospital Form */}
@@ -1762,7 +1809,7 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
             <div className="w-full max-w-4xl bg-[#0B1120] border border-white/[0.14] rounded-2xl p-4 sm:p-5 space-y-3 my-4 print:border-0 print:p-0 print:bg-white">
               <div className="flex items-center justify-between border-b border-white/[0.1] pb-2.5 print:hidden">
                 <div className="text-xs font-semibold text-slate-300">
-                  Permanent Hospital Record · <span className="font-mono text-white">{selectedHospitalDoc.patientId}</span> ({selectedHospitalDoc.encounterId})
+                  Reconciled Record · <span className="font-mono text-white">{selectedHospitalDoc.patientId}</span> ({selectedHospitalDoc.encounterId})
                 </div>
                 <button
                   type="button"
@@ -1781,308 +1828,6 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
             </div>
           </div>
         )}
-
-        {/* INBOUND TREATMENT LOG */}
-        <section className="ed-panel rounded-3xl p-4 sm:p-7 space-y-4 select-text print:hidden">
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] pb-3.5 select-text">
-            <div>
-              <div className="flex items-center gap-2.5 flex-wrap">
-                <h3 className="font-display text-sm sm:text-base font-bold text-slate-100 tracking-tight select-text">
-                  Inbound Treatment Log
-                </h3>
-                <span className="text-xs bg-teal-500/15 text-teal-300 font-bold tabular-nums px-2.5 py-0.5 rounded-full border border-teal-500/30">
-                  {groupedLogs.length} Logged
-                </span>
-              </div>
-              <p className="text-xs sm:text-sm text-slate-400 mt-0.5 select-text">
-                Prehospital medications and interventions reported by responding
-                EMS crews.
-              </p>
-            </div>
-
-            {exportableRecords.length > 0 && (
-              <div className="flex items-center gap-2 flex-wrap">
-                <button
-                  id="btn-copy-log"
-                  type="button"
-                  onClick={() => handleCopySummary(exportableRecords, "log")}
-                  className="px-3 py-1.5 text-xs font-semibold text-slate-200 hover:text-white bg-white/[0.06] hover:bg-white/[0.12] rounded-lg border border-white/[0.1] transition-all flex items-center gap-1.5 min-h-[34px]"
-                >
-                  <Copy className="w-3.5 h-3.5 text-teal-400" />
-                  <span>
-                    {copiedId === "log" ? "Copied!" : "Copy Handover"}
-                  </span>
-                </button>
-                <HandoverExportMenu
-                  id="btn-export-log"
-                  records={exportableRecords}
-                  patients={patients}
-                />
-              </div>
-            )}
-          </div>
-
-          {groupedLogs.length === 0 ? (
-            <div className="text-center py-8 text-slate-500 text-xs select-text">
-              No prehospital treatments recorded yet for this shift.
-            </div>
-          ) : (
-            <div className="space-y-3 select-text">
-              {groupedLogs.map((group) => {
-                const primary = group.items[0];
-                const isGroupReconciled = group.items.every((r) =>
-                  Boolean(r.edReconciled ?? r.isReconciled)
-                );
-                const isSelected = selectedGroupKey === group.groupKey;
-                const combinedDetails = Array.from(
-                  new Set(
-                    group.items
-                      .map((r) => r.additionalDetails?.trim())
-                      .filter((v): v is string => Boolean(v))
-                  )
-                ).join('; ');
-
-                return (
-                  <div
-                    key={group.groupKey}
-                    data-group-id={group.captureGroupId || group.groupKey}
-                    className={`bg-black/40 border rounded-2xl p-4 sm:p-5 transition-all select-text ${
-                      isSelected
-                        ? "border-teal-400/60 ring-1 ring-teal-500/30 bg-teal-950/20"
-                        : "border-white/[0.08] hover:border-white/[0.16]"
-                    }`}
-                  >
-                    <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 select-text">
-                      <div className="flex items-start gap-3 select-text min-w-0 flex-1">
-                        <div className="w-11 h-11 rounded-xl bg-teal-500/10 border border-teal-400/25 text-teal-300 flex items-center justify-center font-mono font-bold tabular-nums text-xs flex-shrink-0 select-text">
-                          {formatTimeHHMM(primary.administeredAt)}
-                        </div>
-                        <div className="select-text min-w-0 flex-1">
-                          {group.items.length === 1 ? (
-                            <div className="flex items-center gap-2 flex-wrap select-text">
-                              {(primary.patientLabel || primary.patientId) && (
-                                <span className="text-[11px] font-bold bg-white/[0.06] text-slate-200 border border-white/[0.12] px-2 py-0.5 rounded-full select-text">
-                                  {primary.patientLabel || primary.patientId}
-                                </span>
-                              )}
-                              <span className="font-display text-base font-bold text-slate-100 select-text">
-                                {formatInterventionDisplay(primary)}
-                              </span>
-                              {primary.isProcedure ? (
-                                <span className="text-[11px] font-bold bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 px-2 py-0.5 rounded-full select-text">
-                                  Procedure
-                                </span>
-                              ) : (
-                                <>
-                                  {primary.unit !== 'N/A' && (
-                                    <span className="text-xs font-bold tabular-nums bg-sky-500/15 text-sky-300 border border-sky-500/30 px-2 py-0.5 rounded-full select-text">
-                                      {primary.dose} {primary.unit}
-                                    </span>
-                                  )}
-                                  {primary.route && primary.route !== 'N/A' && (
-                                    <span className="text-xs font-semibold bg-violet-500/15 text-violet-300 border border-violet-500/30 px-2 py-0.5 rounded-full uppercase select-text">
-                                      {primary.route}
-                                    </span>
-                                  )}
-                                </>
-                              )}
-                              <span className="text-xs text-slate-400 capitalize select-text">
-                                For <strong className="text-slate-200 select-text">{primary.reason}</strong>
-                              </span>
-                            </div>
-                          ) : (
-                            <div className="space-y-1.5 select-text">
-                              <div className="flex items-center gap-2 flex-wrap">
-                                {(primary.patientLabel || primary.patientId) && (
-                                  <span className="text-[11px] font-bold bg-white/[0.06] text-slate-200 border border-white/[0.12] px-2 py-0.5 rounded-full select-text">
-                                    {primary.patientLabel || primary.patientId}
-                                  </span>
-                                )}
-                                <span className="text-[11px] font-bold bg-teal-500/15 text-teal-300 border border-teal-500/30 px-2 py-0.5 rounded-full select-text">
-                                  {group.items.length} Interventions
-                                </span>
-                              </div>
-                              <div className="space-y-1.5 pl-2 border-l border-teal-500/30">
-                                {group.items.map((itemRec) => (
-                                  <div
-                                    key={itemRec.id}
-                                    className="flex items-center gap-2 flex-wrap select-text"
-                                  >
-                                    <span className="text-[11px] font-mono text-slate-400 tabular-nums">
-                                      {formatTimeHHMM(itemRec.administeredAt)}
-                                    </span>
-                                    <span className="font-display text-sm sm:text-base font-bold text-slate-100 select-text">
-                                      {formatInterventionDisplay(itemRec)}
-                                    </span>
-                                    {itemRec.isProcedure ? (
-                                      <span className="text-[11px] font-bold bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 px-2 py-0.5 rounded-full select-text">
-                                        Procedure
-                                      </span>
-                                    ) : (
-                                      <>
-                                        {itemRec.unit !== 'N/A' && (
-                                          <span className="text-xs font-bold tabular-nums bg-sky-500/15 text-sky-300 border border-sky-500/30 px-2 py-0.5 rounded-full select-text">
-                                            {itemRec.dose} {itemRec.unit}
-                                          </span>
-                                        )}
-                                        {itemRec.route && itemRec.route !== 'N/A' && (
-                                          <span className="text-xs font-semibold bg-violet-500/15 text-violet-300 border border-violet-500/30 px-2 py-0.5 rounded-full uppercase select-text">
-                                            {itemRec.route}
-                                          </span>
-                                        )}
-                                      </>
-                                    )}
-                                    {itemRec.reason && itemRec.reason !== 'other medical' && (
-                                      <span className="text-xs text-slate-400 capitalize select-text">
-                                        For <strong className="text-slate-200 select-text">{itemRec.reason}</strong>
-                                      </span>
-                                    )}
-                                  </div>
-                                ))}
-                              </div>
-                            </div>
-                          )}
-
-                          <p className="text-xs text-slate-400 italic mt-1.5 font-sans line-clamp-1 select-text">
-                            "{primary.rawText}"
-                          </p>
-                          {combinedDetails && (
-                            <p className="text-xs text-teal-300/90 mt-1 line-clamp-1 select-text">
-                              Note: {combinedDetails}
-                            </p>
-                          )}
-                        </div>
-                      </div>
-
-                      <div className="flex items-center gap-2 self-end sm:self-center flex-wrap">
-                        {isGroupReconciled ? (
-                          <span className="text-[11px] text-slate-950 bg-gradient-to-r from-teal-400 to-emerald-400 px-2.5 py-0.5 rounded-full flex items-center gap-1 select-text font-bold animate-in fade-in shadow-sm">
-                            ✓ ED Reconciled
-                          </span>
-                        ) : (
-                          <>
-                            <span className="text-[11px] text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 px-2.5 py-0.5 rounded-full flex items-center gap-1 select-text font-semibold">
-                              <CheckCircle2 className="w-3 h-3 text-emerald-400" />
-                              Logged
-                            </span>
-                            <button
-                              id={`btn-reconcile-row-${group.groupKey}`}
-                              onClick={() => handleReconcileLogGroup(group)}
-                              className="px-2.5 py-1 text-[11px] font-bold text-slate-950 bg-gradient-to-r from-teal-400 to-emerald-400 hover:from-teal-300 hover:to-emerald-300 rounded-xl transition-all shadow-sm min-h-[30px]"
-                            >
-                              Accept & Reconcile
-                            </button>
-                          </>
-                        )}
-                        <button
-                          onClick={() =>
-                            setSelectedGroupKey(isSelected ? null : group.groupKey)
-                          }
-                          className="px-3 py-1 text-xs font-semibold text-slate-200 hover:text-white bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.1] rounded-xl transition-all min-h-[34px]"
-                        >
-                          {isSelected ? "Close" : "Details"}
-                        </button>
-                      </div>
-                    </div>
-
-                    {/* Clean Clinical Details Drawer */}
-                    {isSelected && (
-                      <div className="mt-3.5 pt-3.5 border-t border-white/[0.08] text-xs space-y-2.5 select-text">
-                        <div className="flex items-center justify-between text-slate-400 select-text">
-                          <span className="font-semibold text-slate-300">
-                            {group.items.length > 1
-                              ? `Handover Note Details (${group.items.length} Interventions)`
-                              : 'Handover Note Details'}
-                          </span>
-                          <div className="flex items-center gap-3">
-                            <button
-                              onClick={() => handleCopySummary(group.items, group.groupKey)}
-                              className="text-teal-300 hover:text-teal-200 hover:underline flex items-center gap-1 min-h-[28px]"
-                            >
-                              <Copy className="w-3 h-3" />{' '}
-                              {copiedId === group.groupKey ? 'Copied!' : 'Copy'}
-                            </button>
-                            <HandoverExportMenu
-                              compact
-                              id={`btn-export-row-${group.groupKey}`}
-                              records={group.items}
-                              patients={patients}
-                            />
-                          </div>
-                        </div>
-                        <div className="bg-[#04070D] p-3.5 rounded-xl border border-white/[0.07] space-y-2.5 text-slate-300 select-text">
-                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                            <div>
-                              <span className="text-slate-500 block text-[11px]">Crew Note</span>
-                              <span className="italic text-slate-100 select-text">
-                                "{primary.rawText}"
-                              </span>
-                            </div>
-                            <div>
-                              <span className="text-slate-500 block text-[11px]">
-                                Captured / Batch Timestamp
-                              </span>
-                              <span className="text-slate-100 font-mono tabular-nums select-text">
-                                {new Date(primary.capturedAt || primary.administeredAt).toLocaleString()}
-                              </span>
-                            </div>
-                          </div>
-
-                          {group.items.length > 1 && (
-                            <div className="pt-2 border-t border-white/[0.06] space-y-1.5">
-                              <span className="text-slate-500 block text-[11px]">
-                                Grouped Interventions
-                              </span>
-                              {group.items.map((itemRec) => (
-                                <div
-                                  key={itemRec.id}
-                                  className="flex flex-wrap items-center justify-between gap-2 text-xs bg-white/[0.02] px-2.5 py-1.5 rounded-lg border border-white/[0.05]"
-                                >
-                                  <div className="flex flex-wrap items-center gap-2">
-                                    <span className="font-mono text-slate-400">
-                                      [{formatTimeHHMM(itemRec.administeredAt)}]
-                                    </span>
-                                    <span className="font-semibold text-teal-300">
-                                      {formatInterventionDisplay(itemRec)}
-                                    </span>
-                                    {itemRec.unit !== 'N/A' && (
-                                      <span className="text-sky-300 font-mono">
-                                        {itemRec.dose} {itemRec.unit}
-                                      </span>
-                                    )}
-                                    {itemRec.route && itemRec.route !== 'N/A' && (
-                                      <span className="text-violet-300 uppercase">
-                                        {itemRec.route}
-                                      </span>
-                                    )}
-                                    <span className="text-slate-400 capitalize">
-                                      ({itemRec.reason})
-                                    </span>
-                                  </div>
-                                  <span
-                                    className={
-                                      itemRec.edReconciled ?? itemRec.isReconciled
-                                        ? 'text-emerald-300 font-semibold'
-                                        : 'text-amber-300'
-                                    }
-                                  >
-                                    {itemRec.edReconciled ?? itemRec.isReconciled
-                                      ? 'ED Reconciled'
-                                      : 'Pending'}
-                                  </span>
-                                </div>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </section>
       </div>
     </div>
   );

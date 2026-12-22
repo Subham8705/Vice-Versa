@@ -1,5 +1,10 @@
 import { sha256 } from './chain';
 import {
+  buildApiHeaders,
+  markLegacyApiUnauthorized,
+  shouldSkipLegacyApiPolling,
+} from './apiAuthGuard';
+import {
   acknowledgeIncomingEncounterInED,
   getDB,
   upsertHospitalIncomingEncounter,
@@ -450,15 +455,22 @@ export async function syncPendingRadioAlertsForED(): Promise<number> {
     typeof fetch !== 'function' ||
     typeof window === 'undefined' ||
     window.location.origin === 'null' ||
-    window.location.protocol === 'file:'
+    window.location.protocol === 'file:' ||
+    shouldSkipLegacyApiPolling()
   ) {
     return 0;
   }
   try {
+    const headers = await buildApiHeaders();
     const resp = await fetch('/api/radio/pending', {
       method: 'GET',
       credentials: 'include',
+      headers,
     });
+    if (resp.status === 401 || resp.status === 403) {
+      markLegacyApiUnauthorized();
+      return 0;
+    }
     if (!resp.ok) return 0;
     const data = (await resp.json()) as {
       items?: Array<{

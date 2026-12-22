@@ -357,7 +357,6 @@ function buildEmptyMedicationExtractionResult(
   };
 }
 import { PatientQRModal } from './PatientQRModal';
-import { AcousticTxPanel } from './AcousticTxPanel';
 
 type MicPermissionState = 'checking' | 'granted' | 'prompt' | 'denied' | 'unsupported';
 type VoiceWorkflowPhase = 'idle' | 'speaking_readback' | 'listening_commands';
@@ -3916,29 +3915,6 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
           </div>
         )}
       </div>
-
-      {/* TX-ONLY ACOUSTIC RADIO MODEM */}
-      <AcousticTxPanel
-        liveNoteText={inputText}
-        onLiveNoteTextChange={setInputText}
-        onToggleVoiceMic={() => {
-          void toggleListening();
-        }}
-        isVoiceListening={isListening}
-        isVoiceTranscribing={isTranscribing}
-        latestConfirmedSummary={
-          sealedSuccess && sealedSuccess.length > 0
-            ? sealedSuccess
-                .map(
-                  (rec) =>
-                    `${formatInterventionDisplay(rec)}${
-                      rec.unit !== 'N/A' ? ` ${rec.dose} ${rec.unit}` : ''
-                    }${rec.route !== 'N/A' ? ` ${rec.route}` : ''}`
-                )
-                .join('; ')
-            : undefined
-        }
-      />
 
       {qrModalState && (
         <PatientQRModal

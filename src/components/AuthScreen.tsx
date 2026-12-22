@@ -28,6 +28,7 @@ export const AuthScreen: React.FC = () => {
   const [submitting, setSubmitting] = useState(false);
   const [googleSubmitting, setGoogleSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
   const handleSelectRole = (nextRole: F2RUserRole) => {
     setSelectedRole(nextRole);
@@ -37,14 +38,16 @@ export const AuthScreen: React.FC = () => {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setSuccessMsg(null);
 
     const trimmedEmail = email.trim();
-    if (!trimmedEmail || !trimmedEmail.includes('@')) {
+    const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (!emailPattern.test(trimmedEmail)) {
       setError('Please enter a valid email address.');
       return;
     }
     if (password.length < 6) {
-      setError('Password must be at least 6 characters.');
+      setError('Password must be at least 6 characters long.');
       return;
     }
 
@@ -53,9 +56,11 @@ export const AuthScreen: React.FC = () => {
       if (mode === 'login') {
         await signInWithEmail(trimmedEmail, password, selectedRole);
       } else {
+        setSuccessMsg('Account created successfully! Entering F2R...');
         await signUpWithEmail(trimmedEmail, password, selectedRole);
       }
     } catch (err) {
+      setSuccessMsg(null);
       setError(err instanceof Error ? err.message : 'Unable to continue. Please try again.');
     } finally {
       setSubmitting(false);
@@ -171,6 +176,16 @@ export const AuthScreen: React.FC = () => {
             </button>
           </div>
         </div>
+
+        {/* Success Banner */}
+        {successMsg && (
+          <div
+            role="status"
+            className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs font-semibold text-emerald-800"
+          >
+            <span>{successMsg}</span>
+          </div>
+        )}
 
         {/* Error Banner */}
         {error && (

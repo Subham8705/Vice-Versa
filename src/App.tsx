@@ -11,7 +11,6 @@ import type {
   DraftPatientDetailsState,
   PatientDraftFieldKey,
 } from './lib/patientSectionParser';
-import { RunSheetTab } from './components/RunSheetTab';
 import { HospitalDashboard } from './components/HospitalDashboard';
 import { ScannedHandoverPage } from './components/ScannedHandoverPage';
 import { ThreeChannelTransferPanel } from './components/ThreeChannelTransferPanel';
@@ -228,9 +227,9 @@ export function App() {
     return () => window.removeEventListener('hashchange', onHashGuard);
   }, [authUser]);
 
-  // Sliding session renewal (legacy no-op safeguard when using Firebase/Demo auth)
+  // Skip legacy cookie-based session refresh when authenticated via Firebase or Demo Mode
   useEffect(() => {
-    if (!authUser) return;
+    if (!authUser || firebaseUser || demoUser) return;
     const interval = setInterval(() => {
       if (typeof navigator !== 'undefined' && !navigator.onLine) return;
       void refreshActiveSession().then((snap) => {
@@ -240,16 +239,18 @@ export function App() {
       });
     }, 5 * 60 * 1000);
     return () => clearInterval(interval);
-  }, [authUser]);
+  }, [authUser, firebaseUser, demoUser]);
 
-  // Listen to browser online event to automatically upload queued Internet handovers and re-verify session
+  // Listen to browser online event to automatically upload queued Internet handovers
   useEffect(() => {
     const handleOnline = () => {
-      void refreshActiveSession().then((snap) => {
-        if (snap.user) {
-          setNeedsReverification(snap.needsReverification);
-        }
-      });
+      if (!firebaseUser && !demoUser) {
+        void refreshActiveSession().then((snap) => {
+          if (snap.user) {
+            setNeedsReverification(snap.needsReverification);
+          }
+        });
+      }
       void restoreInternetAndSync({ force: true }).then((count) => {
         if (count > 0) {
           setSidebarToast(`Internet restored — synced ${count} queued handover(s)`);
@@ -633,8 +634,16 @@ export function App() {
               </div>
             ) : (
               <>
-                {/* A. Patient Information */}
-                <section id="section-patient-info" className="scroll-mt-20">
+                {/* Step 1 — Patient Details & Optional Vitals */}
+                <section id="section-patient-info" className="scroll-mt-20 space-y-2.5">
+                  <div className="flex items-center gap-2 px-1">
+                    <span className="inline-flex items-center justify-center w-5 h-5 rounded-full bg-[#0F766E] text-white text-[10px] font-bold">
+                      1
+                    </span>
+                    <h2 className="text-xs font-bold uppercase tracking-wider text-slate-700">
+                      Patient Details
+                    </h2>
+                  </div>
                   <ParamedicPatientInfoSection
                     key={`pat-info-${activePatient?.id ?? 'none'}-${activePatient?.encounterId ?? 'none'}`}
                     activePatient={activePatient}
@@ -642,13 +651,25 @@ export function App() {
                     onUpdatePendingPatientDraft={handleUpdatePendingPatientDraft}
                     onProfileUpdated={() => loadRecords(activePatientId)}
                   />
+                  <div id="section-vitals" className="scroll-mt-20">
+                    <ParamedicVitalsSection
+                      key={`vitals-${activePatient?.id ?? 'none'}-${activePatient?.encounterId ?? 'none'}`}
+                      activePatient={activePatient}
+                      onVitalsUpdated={() => loadRecords(activePatientId)}
+                    />
+                  </div>
                 </section>
 
-                {/* B. Clinical Documentation (Voice, MedASR, Treatment Notes, AI Extraction) */}
-                <section id="section-voice-capture" className="scroll-mt-20 space-y-2">
-                  <h2 className="text-xs font-bold uppercase tracking-wider text-slate-600 px-1">
-                    B. Clinical Documentation (Voice &amp; AI Extraction)
-                  </h2>
+                {/* Step 2 — Clinical Documentation (Voice & Extraction) */}
+                <section id="section-voice-capture" className="scroll-mt-20 space-y-2.5">
+                  <div className="flex items-center gap-2 px-1">
+                    <span className="inline-flex items-center justify-center w-5 h-5 rounded-full bg-[#0F766E] text-white text-[10px] font-bold">
+                      2
+                    </span>
+                    <h2 className="text-xs font-bold uppercase tracking-wider text-slate-700">
+                      Clinical Documentation
+                    </h2>
+                  </div>
                   <CaptureTab
                     key={`capture-${activePatient?.id ?? 'none'}-${activePatient?.encounterId ?? 'none'}`}
                     activePatient={activePatient}
@@ -663,37 +684,19 @@ export function App() {
                   />
                 </section>
 
-                {/* C. Vitals */}
-                <section id="section-vitals" className="scroll-mt-20">
-                  <ParamedicVitalsSection
-                    key={`vitals-${activePatient?.id ?? 'none'}-${activePatient?.encounterId ?? 'none'}`}
-                    activePatient={activePatient}
-                    onVitalsUpdated={() => loadRecords(activePatientId)}
-                  />
-                </section>
-
-                {/* D. Verified Treatment */}
-                <section id="section-verified-runsheet" className="scroll-mt-20 space-y-2">
-                  <h2 className="text-xs font-bold uppercase tracking-wider text-slate-600 px-1">
-                    D. Verified Treatment ({records.length})
-                  </h2>
-                  <RunSheetTab
-                    key={`runsheet-${activePatient?.id ?? 'none'}-${activePatient?.encounterId ?? 'none'}`}
-                    activePatient={activePatient}
-                    records={records}
-                    onRefreshRecords={() => loadRecords(activePatientId)}
-                    onGoToCapture={() => scrollToWorkspaceSection('capture')}
-                    onGoToClinicalInfo={() => scrollToWorkspaceSection('clinical')}
-                  />
-                </section>
-
-                {/* E. Handover (Internet, Simulated Radio, Encrypted QR) */}
-                <section id="section-three-channel-transfer" className="scroll-mt-20 space-y-2">
-                  <h2 className="text-xs font-bold uppercase tracking-wider text-slate-600 px-1">
-                    E. Handover &amp; Transfer Status
-                  </h2>
+                {/* Step 3 — Patient Handover (Unified 3-Channel Hub) */}
+                <section id="section-three-channel-transfer" className="scroll-mt-20 space-y-2.5">
+                  <div id="section-verified-runsheet" className="flex items-center gap-2 px-1 scroll-mt-20">
+                    <span className="inline-flex items-center justify-center w-5 h-5 rounded-full bg-[#0F766E] text-white text-[10px] font-bold">
+                      3
+                    </span>
+                    <h2 className="text-xs font-bold uppercase tracking-wider text-slate-700">
+                      Patient Handover
+                    </h2>
+                  </div>
                   <ThreeChannelTransferPanel
                     activePatient={activePatient}
+                    records={records}
                     onHandoverDispatched={() => {
                       setHasUnreadAlert(true);
                       void loadRecords(activePatientId);
