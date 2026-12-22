@@ -239,8 +239,22 @@ export default defineConfig({
       },
       workbox: {
         globPatterns: ['**/*.{js,css,html,ico,png,svg}'],
-        globIgnores: ['**/ort-wasm*.wasm', '**/*.onnx', '**/deepfilternet*', '**/noiseSuppression*'],
+        globIgnores: ['**/ort-wasm*.wasm', '**/kws*.wasm', '**/*.onnx', '**/deepfilternet*', '**/noiseSuppression*'],
         runtimeCaching: [
+          {
+            urlPattern: /\/assets\/kws[^/]*\.wasm$/i,
+            handler: 'CacheFirst',
+            options: {
+              cacheName: 'f2r-kws-wasm-v1',
+              expiration: {
+                maxEntries: 4,
+                maxAgeSeconds: 60 * 60 * 24 * 365,
+              },
+              cacheableResponse: {
+                statuses: [0, 200],
+              },
+            },
+          },
           {
             urlPattern:
               /\/assets\/(?:deepfilternet|noiseSuppression|df_bg|DeepFilterNet3)[^/]*\.(?:js|wasm|gz)$/i,
@@ -275,6 +289,9 @@ export default defineConfig({
       },
     }),
   ],
+  optimizeDeps: {
+    exclude: ['@sherpaw/kws'],
+  },
   preview: {
     allowedHosts: true,
     host: true,

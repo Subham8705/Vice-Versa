@@ -1,6 +1,6 @@
 export const MEDASR_SAMPLE_RATE = 16000;
 export const MIN_RECORDING_DURATION_SEC = 0.3;
-export const MIN_SPEECH_PEAK_AMPLITUDE = 0.005;
+export const MIN_SPEECH_PEAK_AMPLITUDE = 0.003;
 
 export interface PreparedMedAsrAudio {
   samples: Float32Array;
@@ -28,6 +28,83 @@ function computePeakAmplitude(samples: Float32Array): number {
     }
   }
   return peak;
+}
+
+/**
+ * Applies gentle, strictly bounded gain normalization to soft speech buffers
+ * before MedASR inference so quiet headsets stay legible without clipping or
+ * amplifying true background silence.
+ */
+export function normalizeSpeechBufferForAsr(samples: Float32Array): Float32Array {
+  if (samples.length === 0) return samples;
+  let peak = 0;
+  let sumSq = 0;
+  for (let i = 0; i < samples.length; i += 1) {
+    const s = samples[i];
+    const abs = Math.abs(s);
+    if (abs > peak) peak = abs;
+    sumSq += s * s;
+  }
+  const rms = Math.sqrt(sumSq / samples.length);
+  // Do not amplify quiet room noise when no genuine vocal peak is present.
+  if (peak < 0.008 || rms < 0.002 || rms >= 0.075 || peak >= 0.55) {
+    return samples;
+  }
+
+  const targetGain = Math.min(3.5, 0.075 / rms, 0.85 / peak);
+  if (targetGain <= 1.08) {
+    return samples;
+  }
+
+  const out = new Float32Array(samples.length);
+  for (let i = 0; i < samples.length; i += 1) {
+    const v = samples[i] * targetGain;
+    out[i] = v > 0.98 ? 0.98 : v < -0.98 ? -0.98 : v;
+  }
+  return out;
+}
+
+/**
+ * Matches wake lead-in RMS level to the recorded Denoiser/Opus buffer and smoothly
+ * cross-fades the boundary so MedASR does not clip or split the opening syllable.
+ */
+export function blendLeadInWithRecordedSpeech(
+  leadInSamples: Float32Array,
+  recordedSamples: Float32Array
+): Float32Array {
+  if (leadInSamples.length === 0) return recordedSamples;
+  if (recordedSamples.length === 0) return leadInSamples;
+
+  const computeRms = (buf: Float32Array) => {
+    let sum = 0;
+    for (let i = 0; i < buf.length; i += 1) sum += buf[i] * buf[i];
+    return Math.sqrt(sum / Math.max(1, buf.length));
+  };
+
+  const leadRms = computeRms(leadInSamples);
+  const recRms = computeRms(recordedSamples);
+  const scale =
+    leadRms >= 0.002 && recRms >= 0.002
+      ? Math.max(0.35, Math.min(3.2, recRms / leadRms))
+      : 1;
+
+  const fadeSamples = Math.min(120, leadInSamples.length, recordedSamples.length);
+  const merged = new Float32Array(leadInSamples.length + recordedSamples.length - fadeSamples);
+
+  const nonOverlapLead = leadInSamples.length - fadeSamples;
+  for (let i = 0; i < nonOverlapLead; i += 1) {
+    const v = leadInSamples[i] * scale;
+    merged[i] = v > 0.98 ? 0.98 : v < -0.98 ? -0.98 : v;
+  }
+  for (let k = 0; k < fadeSamples; k += 1) {
+    const alpha = (k + 1) / (fadeSamples + 1);
+    const a = leadInSamples[nonOverlapLead + k] * scale;
+    const b = recordedSamples[k];
+    const v = a * (1 - alpha) + b * alpha;
+    merged[nonOverlapLead + k] = v > 0.98 ? 0.98 : v < -0.98 ? -0.98 : v;
+  }
+  merged.set(recordedSamples.subarray(fadeSamples), nonOverlapLead + fadeSamples);
+  return merged;
 }
 
 /**

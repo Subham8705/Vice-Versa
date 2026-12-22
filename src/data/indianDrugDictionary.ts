@@ -151,6 +151,22 @@ export const INDIAN_DRUG_DICTIONARY: IndianDrugEntry[] = [
     fuzzyEligible: true,
   },
   {
+    id: 'cetirizine',
+    generic: 'Cetirizine',
+    drugCode: '372523007',
+    aliases: [
+      'cetirizine',
+      'cetirizine hydrochloride',
+      'cetirizine hcl',
+      'cetrizine',
+      'cetzine',
+      'okacet',
+      'alerid',
+      'zyrtec',
+    ],
+    fuzzyEligible: true,
+  },
+  {
     id: 'dexamethasone',
     generic: 'Dexamethasone',
     drugCode: '372584003',
@@ -371,7 +387,7 @@ export const INDIAN_DRUG_DICTIONARY: IndianDrugEntry[] = [
     id: 'oxygen',
     generic: 'Oxygen',
     drugCode: '24099007',
-    aliases: ['oxygen', 'o2'],
+    aliases: ['oxygen therapy', 'oxygen', 'o2'],
     fuzzyEligible: true,
   },
 ];
@@ -387,7 +403,7 @@ export interface BrandMatchResult {
   end: number;
 }
 
-// Common non-drug clinical words excluded from fuzzy matching so edit distance never false-matches prose
+// Common non-drug clinical words excluded from un-numbered fuzzy matching
 const FUZZY_STOP_WORDS = new Set([
   'gave',
   'give',
@@ -401,10 +417,13 @@ const FUZZY_STOP_WORDS = new Set([
   'injection',
   'push',
   'oral',
+  'orally',
   'pain',
   'chest',
   'severe',
   'acute',
+  'mild',
+  'fever',
   'minutes',
   'minute',
   'allergic',
@@ -436,6 +455,195 @@ const FUZZY_STOP_WORDS = new Set([
   'started',
   'compressions',
   'tourniquet',
+  'nebulizer',
+  'nebuliser',
+  'nebulized',
+  'nebulised',
+  'liters',
+  'litres',
+  'liter',
+  'litre',
+  'milligrams',
+  'milligram',
+  'milliliters',
+  'millilitres',
+  'micrograms',
+  'grams',
+  'therapy',
+  'another',
+  'second',
+  'followed',
+  'years',
+  'months',
+  'weight',
+  'patient',
+  'patiently',
+  'person',
+  'child',
+  'adult',
+  'dose',
+  'doses',
+  'amount',
+  'volume',
+  'fluid',
+  'fluids',
+  'unit',
+  'units',
+  'tab',
+  'tabs',
+  'cap',
+  'caps',
+  'bottle',
+  'vial',
+  'ampoule',
+  'pack',
+  'strip',
+  'drop',
+  'drops',
+  'spray',
+  'sprays',
+  'puff',
+  'puffs',
+  'syrup',
+  'count',
+  'score',
+  'rate',
+  'room',
+  'bed',
+  'hours',
+  'vitals',
+  'complaint',
+  'chief',
+  'male',
+  'female',
+  'unresponsive',
+  'alert',
+  'medication',
+  'medications',
+  'treatment',
+  'details',
+  'particulars',
+  'total',
+]);
+
+// Words allowed ONLY when explicitly paired with an exact fixed brand strength
+// (e.g. "total 650 tablet", "do 650", "ban 40") and NOT followed by mass/volume units.
+const CONTEXTUAL_STRENGTH_PAIRED_TOKENS = new Set([
+  'total',
+  'do',
+  'to',
+  'too',
+  'two',
+  'ban',
+  'fan',
+]);
+
+const DOSE_UNIT_OR_MEASURE_FOLLOW_WORDS = new Set([
+  'mg',
+  'mcg',
+  'ug',
+  'ml',
+  'g',
+  'kg',
+  'kgs',
+  'kilo',
+  'kilos',
+  'kilogram',
+  'kilograms',
+  'l',
+  'lpm',
+  'yrs',
+  'yr',
+  'years',
+  'year',
+  'months',
+  'month',
+  'bpm',
+  'mmhg',
+  'min',
+  'mins',
+  'minute',
+  'minutes',
+  'hour',
+  'hours',
+  'hr',
+  'hrs',
+  'dose',
+  'amount',
+  'volume',
+  'fluid',
+  'score',
+  'count',
+  'total',
+]);
+
+const MED_ACTION_CONTEXT_WORDS = new Set([
+  'gave',
+  'give',
+  'given',
+  'administer',
+  'administered',
+  'administering',
+  'inject',
+  'injected',
+  'infuse',
+  'infused',
+  'start',
+  'started',
+  'took',
+  'take',
+  'medication',
+  'medications',
+  'medicine',
+  'treatment',
+  'drug',
+  'rx',
+  'prescribed',
+  'for',
+]);
+
+const MED_FORMULATION_CONTEXT_WORDS = new Set([
+  'tablet',
+  'tablets',
+  'tab',
+  'tabs',
+  'capsule',
+  'capsules',
+  'cap',
+  'caps',
+  'syrup',
+  'drops',
+  'spray',
+  'inhaler',
+  'puff',
+  'puffs',
+  'neb',
+  'nebs',
+  'nebulizer',
+  'nebuliser',
+  'vial',
+  'ampoule',
+  'oral',
+  'orally',
+  'po',
+  'iv',
+  'im',
+  'sl',
+  'sublingual',
+]);
+
+const PATIENT_OR_NEGATION_PREV_WORDS = new Set([
+  'name',
+  'named',
+  'complaint',
+  'age',
+  'aged',
+  'weight',
+  'weighing',
+  'how',
+  'you',
+  'to',
+  'not',
 ]);
 
 function normalizeSpokenBrandNumbers(input: string): string {
@@ -453,32 +661,154 @@ function normalizeSpokenBrandNumbers(input: string): string {
 }
 
 function phoneticNormalizeWord(word: string): string {
-  return word
+  let clean = word
     .toLowerCase()
     .replace(/[^a-z0-9]/g, '')
     .replace(/ph/g, 'f')
-    .replace(/([a-z])\1+/g, '$1')
+    .replace(/qu/g, 'k')
+    .replace(/c(?=[eiy])/g, 's')
+    .replace(/[cq]/g, 'k')
+    .replace(/[dt]/g, 'd')
+    .replace(/[pb]/g, 'p')
+    .replace(/[fv]/g, 'f')
+    .replace(/^[w]/g, 'f')
+    .replace(/[kg]/g, 'k')
+    .replace(/[sz]/g, 's')
+    .replace(/([a-z0-9])\1+/g, '$1')
     .replace(/ow$/g, 'o');
+  if (!clean) return '';
+  return clean.charAt(0) + clean.slice(1).replace(/[aeiouhwy]/g, '');
 }
 
-function editDistance(a: string, b: string): number {
+const NON_DRUG_SHORT_WORDS = new Set([
+  'due',
+  'day',
+  'two',
+  'one',
+  'six',
+  'ten',
+  'now',
+  'old',
+  'yrs',
+  'age',
+  'bad',
+  'big',
+  'low',
+  'red',
+  'dry',
+  'hot',
+  'ill',
+  'man',
+  'her',
+  'his',
+  'she',
+  'him',
+  'you',
+  'our',
+  'all',
+  'any',
+  'can',
+  'had',
+  'has',
+  'was',
+  'are',
+  'use',
+  'try',
+  'see',
+  'run',
+  'off',
+  'out',
+  'per',
+  'pre',
+  'pro',
+  'via',
+  'way',
+  'who',
+  'why',
+  'end',
+  'eye',
+  'ear',
+  'arm',
+  'leg',
+  'hip',
+  'jaw',
+  'rib',
+  'toe',
+  'lip',
+  'cut',
+]);
+
+function damerauEditDistance(a: string, b: string): number {
   const m = a.length;
   const n = b.length;
   if (Math.abs(m - n) > 3) return 99;
-  const dp: number[] = Array.from({ length: n + 1 }, (_, j) => j);
+  const dp: number[][] = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(0));
+  for (let i = 0; i <= m; i += 1) dp[i][0] = i;
+  for (let j = 0; j <= n; j += 1) dp[0][j] = j;
 
-  for (let i = 1; i <= m; i++) {
-    let prevDiag = dp[0];
-    dp[0] = i;
-    for (let j = 1; j <= n; j++) {
-      const temp = dp[j];
+  for (let i = 1; i <= m; i += 1) {
+    for (let j = 1; j <= n; j += 1) {
       const cost = a[i - 1] === b[j - 1] ? 0 : 1;
-      dp[j] = Math.min(dp[j] + 1, dp[j - 1] + 1, prevDiag + cost);
-      prevDiag = temp;
+      let val = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost);
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+        val = Math.min(val, dp[i - 2][j - 2] + 1);
+      }
+      dp[i][j] = val;
     }
   }
-  return dp[n];
+  return dp[m][n];
 }
+
+function longestCommonSubstringLen(a: string, b: string): number {
+  if (!a || !b) return 0;
+  const dp = new Array<number>(b.length + 1).fill(0);
+  let best = 0;
+  for (let i = 1; i <= a.length; i += 1) {
+    for (let j = b.length; j >= 1; j -= 1) {
+      if (a[i - 1] === b[j - 1]) {
+        dp[j] = dp[j - 1] + 1;
+        if (dp[j] > best) best = dp[j];
+      } else {
+        dp[j] = 0;
+      }
+    }
+  }
+  return best;
+}
+
+// Recognized non-EMS medicine names that must not be blindly overwritten into another brand
+// just because a number like "650" follows in atypical/outpatient speech, UNLESS the candidate
+// looks like a strong ASR syllable near-miss on an exact impossible strength + tablet context.
+const KNOWN_DISTINCT_GENERIC_ROOTS = new Set([
+  'ibuprofen',
+  'naproxen',
+  'metformin',
+  'amoxicillin',
+  'azithromycin',
+  'ciprofloxacin',
+  'levofloxacin',
+  'ceftriaxone',
+  'cephalexin',
+  'keflex',
+  'doxycycline',
+  'omeprazole',
+  'rabeprazole',
+  'esomeprazole',
+  'atorvastatin',
+  'rosuvastatin',
+  'amlodipine',
+  'losartan',
+  'telmisartan',
+  'lisinopril',
+  'metoprolol',
+  'atenolol',
+  'insulin',
+  'warfarin',
+  'levothyroxine',
+  'lorazepam',
+  'alprazolam',
+  'clonazepam',
+]);
 
 function formatBrandLabel(alias: string, rawSurface: string): string {
   // Title-case crisp brand names cleanly while keeping short caps like NS/RL/ORS uppercase
@@ -500,7 +830,7 @@ function isBrandAlias(entry: IndianDrugEntry, alias: string): boolean {
   if (genericNorm === aliasNorm) return false;
   // Treat standard English generic spellings (e.g. acetaminophen, frusemide, phenobarbital, normal saline, 0.9 nacl, nacl) cleanly
   if (
-    /^(acetaminophen|frusemide|phenobarbital|acetylsalicylic acid|sodium chloride 0\.9%|normal saline|0\.9 nacl|nacl|lactated ringers|glucose gel|oral glucose|ibuprofen paracetamol|etofylline theophylline|ipratropium salbutamol|amoxicillin clavulanic acid|co-amoxiclav|morphine sulfate|atropine sulfate|hyoscine|dextrose 25|dextrose 50|dextrose|albuterol|o2)$/i.test(
+    /^(acetaminophen|frusemide|phenobarbital|acetylsalicylic acid|sodium chloride 0\.9%|normal saline|0\.9 nacl|nacl|lactated ringers|glucose gel|oral glucose|ibuprofen paracetamol|etofylline theophylline|ipratropium salbutamol|amoxicillin clavulanic acid|co-amoxiclav|morphine sulfate|atropine sulfate|hyoscine|dextrose 25|dextrose 50|dextrose|oxygen therapy|o2)$/i.test(
       alias
     )
   ) {
@@ -509,17 +839,150 @@ function isBrandAlias(entry: IndianDrugEntry, alias: string): boolean {
   return true;
 }
 
+function spansOverlap(aStart: number, aEnd: number, bStart: number, bEnd: number): boolean {
+  return aStart < bEnd && bStart < aEnd;
+}
+
+const EXACT_SINGLE_WORD_KNOWN_TERMS = new Set<string>([
+  ...FUZZY_STOP_WORDS,
+  ...KNOWN_DISTINCT_GENERIC_ROOTS,
+  ...MED_ACTION_CONTEXT_WORDS,
+  ...MED_FORMULATION_CONTEXT_WORDS,
+  ...DOSE_UNIT_OR_MEASURE_FOLLOW_WORDS,
+  ...NON_DRUG_SHORT_WORDS,
+]);
+for (const entry of INDIAN_DRUG_DICTIONARY) {
+  for (const alias of entry.aliases) {
+    if (!alias.includes(' ')) {
+      EXACT_SINGLE_WORD_KNOWN_TERMS.add(alias.toLowerCase());
+    }
+  }
+}
+
+const GLUED_MEDICATION_PREFIXES = [
+  'with',
+  'from',
+  'gave',
+  'give',
+  'take',
+  'took',
+  'via',
+  'for',
+  'and',
+  'the',
+  'has',
+  'had',
+  'to',
+  'of',
+  'in',
+  'on',
+  'at',
+  'by',
+  'or',
+  'a',
+];
+
+function findMedicationMatchesInternal(rawText: string, skipGlueSplit: boolean): BrandMatchResult[] {
+  const input = skipGlueSplit ? rawText : splitGluedMedicationTokens(rawText);
+  return runIndianDrugScan(input);
+}
+
 /**
- * Matches Indian drug brands, generic molecules, or EMS shorthand from clinical prose
- * with exact matching first and bounded offline fuzzy tolerance for STT typos
- * (e.g. "dollow 650" -> Dolo 650, "eco sprint 75" -> Ecosprin 75, "pan forty" -> Pan 40).
+ * Separates short function/verb words accidentally glued by ASR onto a known medication
+ * token (e.g. "ofDlo 650" -> "of Dlo 650", "withAspirin" -> "with Aspirin") without
+ * touching ordinary English words, clinical terms, numbers, units, or negations.
  */
-export function matchIndianDrugDictionary(rawText: string): BrandMatchResult | null {
-  if (!rawText || !rawText.trim()) return null;
+export function splitGluedMedicationTokens(rawText: string): string {
+  if (!rawText || !rawText.trim()) return rawText;
 
-  const normalizedNumsText = normalizeSpokenBrandNumbers(rawText);
+  const tokenRegex = /[a-zA-Z0-9]+/g;
+  const tokens: Array<{ word: string; start: number; end: number }> = [];
+  let m: RegExpExecArray | null;
+  while ((m = tokenRegex.exec(rawText)) !== null) {
+    tokens.push({ word: m[0], start: m.index, end: m.index + m[0].length });
+  }
+  if (tokens.length === 0) return rawText;
 
-  // 1. Exact phrase matching (longest aliases first so "dolo 650" beats "dolo", "ipratropium + salbutamol" beats "salbutamol")
+  const sentenceHasMedContext = tokens.some((t) => {
+    const low = t.word.toLowerCase();
+    return MED_ACTION_CONTEXT_WORDS.has(low) || MED_FORMULATION_CONTEXT_WORDS.has(low);
+  });
+
+  const edits: Array<{ start: number; end: number; replacement: string }> = [];
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const { word, start, end } = tokens[i];
+    if (word.length < 4 || !/^[a-zA-Z]+$/.test(word)) continue;
+    const lower = word.toLowerCase();
+    if (EXACT_SINGLE_WORD_KNOWN_TERMS.has(lower)) continue;
+
+    const nextWord = i + 1 < tokens.length ? tokens[i + 1].word : '';
+    const numSuffix = /^\d+$/.test(nextWord) ? nextWord : null;
+
+    for (const prefix of GLUED_MEDICATION_PREFIXES) {
+      if (word.length <= prefix.length + 2) continue;
+      if (!lower.startsWith(prefix)) continue;
+
+      const rawPrefix = word.slice(0, prefix.length);
+      const rest = word.slice(prefix.length);
+      const restLower = rest.toLowerCase();
+      const isCamelBoundary = /^[a-z]+$/.test(rawPrefix) && /^[A-Z]/.test(rest);
+
+      // Single-letter prefixes like "a" split only on an explicit camelCase boundary ("aDolo")
+      if (prefix.length === 1 && !isCamelBoundary) continue;
+      if (
+        restLower.length < 3 ||
+        FUZZY_STOP_WORDS.has(restLower) ||
+        NON_DRUG_SHORT_WORDS.has(restLower) ||
+        MED_ACTION_CONTEXT_WORDS.has(restLower) ||
+        MED_FORMULATION_CONTEXT_WORDS.has(restLower)
+      ) {
+        continue;
+      }
+      if (!isCamelBoundary && !sentenceHasMedContext && !numSuffix) continue;
+
+      const probeText = numSuffix ? `gave ${rest} ${numSuffix} tablet` : `gave ${rest} tablet`;
+      const probeMatches = findMedicationMatchesInternal(probeText, true);
+      const matched = probeMatches.find(
+        (hit) =>
+          hit.matchedSurfaceText.toLowerCase().startsWith(restLower) ||
+          hit.start <= 5
+      );
+      if (matched) {
+        edits.push({
+          start,
+          end,
+          replacement: `${rawPrefix} ${rest}`,
+        });
+        break;
+      }
+    }
+  }
+
+  if (edits.length === 0) return rawText;
+
+  let out = rawText;
+  for (let i = edits.length - 1; i >= 0; i -= 1) {
+    const e = edits[i];
+    out = `${out.slice(0, e.start)}${e.replacement}${out.slice(e.end)}`;
+  }
+  return out;
+}
+
+/**
+ * Returns ALL non-overlapping drug/brand matches across `rawText` sorted by `start` offset.
+ * Longer surface spans take priority on overlaps (e.g. "ipratropium + salbutamol" beats "salbutamol",
+ * "dolo 650" beats "dolo"). Shares logic cleanly with `matchIndianDrugDictionary`.
+ */
+export function findAllIndianDrugMatches(rawText: string): BrandMatchResult[] {
+  return findMedicationMatchesInternal(rawText, false);
+}
+
+function runIndianDrugScan(rawText: string): BrandMatchResult[] {
+  if (!rawText || !rawText.trim()) return [];
+
+  const exactHits: BrandMatchResult[] = [];
+
   const candidates: Array<{ entry: IndianDrugEntry; alias: string }> = [];
   for (const entry of INDIAN_DRUG_DICTIONARY) {
     for (const alias of entry.aliases) {
@@ -530,16 +993,18 @@ export function matchIndianDrugDictionary(rawText: string): BrandMatchResult | n
 
   for (const { entry, alias } of candidates) {
     const escaped = alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
-    const regex = new RegExp(`(?:^|[^a-z0-9])(${escaped})(?=$|[^a-z0-9])`, 'i');
-
-    const matchRaw = rawText.match(regex);
-    if (matchRaw && matchRaw.index !== undefined) {
-      const surface = matchRaw[1];
-      const start = matchRaw.index + matchRaw[0].indexOf(surface);
+    const regex = new RegExp(`(?:^|[^a-z0-9])(${escaped})(?=$|[^a-z0-9])`, 'gi');
+    let m: RegExpExecArray | null;
+    while ((m = regex.exec(rawText)) !== null) {
+      const surface = m[1];
+      const start = m.index + m[0].indexOf(surface);
       const end = start + surface.length;
+      if (exactHits.some((existing) => spansOverlap(start, end, existing.start, existing.end))) {
+        continue;
+      }
       const fixedStrength = entry.fixedStrengths?.[alias.toLowerCase()];
       const spokenIsBrand = isBrandAlias(entry, alias);
-      return {
+      exactHits.push({
         entry,
         matchedAlias: alias,
         matchedSurfaceText: surface,
@@ -548,120 +1013,315 @@ export function matchIndianDrugDictionary(rawText: string): BrandMatchResult | n
         isFuzzyMatch: false,
         start,
         end,
-      };
-    }
-
-    const matchNorm = normalizedNumsText.match(regex);
-    if (matchNorm && matchNorm.index !== undefined) {
-      const surface = matchNorm[1];
-      const fixedStrength = entry.fixedStrengths?.[alias.toLowerCase()];
-      const spokenIsBrand = isBrandAlias(entry, alias);
-      return {
-        entry,
-        matchedAlias: alias,
-        matchedSurfaceText: surface,
-        brandSpoken: spokenIsBrand ? formatBrandLabel(alias, surface) : undefined,
-        fixedStrength,
-        isFuzzyMatch: false,
-        start: 0,
-        end: rawText.length,
-      };
+      });
     }
   }
 
-  // 2. Bounded offline fuzzy matching on tokenized windows (handles "dollow 650", "eco sprint 75", etc.)
+  // Fallback for spoken multi-word brand numbers like "dolo six fifty" when raw digits weren't typed
+  const normalizedNumsText = normalizeSpokenBrandNumbers(rawText);
+  if (normalizedNumsText !== rawText && exactHits.length === 0) {
+    for (const { entry, alias } of candidates) {
+      const escaped = alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
+      const regex = new RegExp(`(?:^|[^a-z0-9])(${escaped})(?=$|[^a-z0-9])`, 'i');
+      const matchNorm = normalizedNumsText.match(regex);
+      if (matchNorm && matchNorm.index !== undefined) {
+        const surface = matchNorm[1];
+        const fixedStrength = entry.fixedStrengths?.[alias.toLowerCase()];
+        const spokenIsBrand = isBrandAlias(entry, alias);
+        exactHits.push({
+          entry,
+          matchedAlias: alias,
+          matchedSurfaceText: surface,
+          brandSpoken: spokenIsBrand ? formatBrandLabel(alias, surface) : undefined,
+          fixedStrength,
+          isFuzzyMatch: false,
+          start: 0,
+          end: rawText.length,
+        });
+        break;
+      }
+    }
+  }
+
+  // Scan bounded fuzzy matches outside exact-matched character spans
   const tokenRegex = /[a-zA-Z0-9]+/g;
   const words: Array<{ word: string; start: number; end: number }> = [];
-  let m: RegExpExecArray | null;
-  while ((m = tokenRegex.exec(normalizedNumsText)) !== null) {
-    words.push({ word: m[0], start: m.index, end: m.index + m[0].length });
+  let tm: RegExpExecArray | null;
+  while ((tm = tokenRegex.exec(normalizedNumsText)) !== null) {
+    words.push({ word: tm[0], start: tm.index, end: tm.index + tm[0].length });
   }
 
-  let bestFuzzy: { result: BrandMatchResult; score: number } | null = null;
+  const fuzzyCandidates: Array<{ result: BrandMatchResult; score: number }> = [];
 
   for (let i = 0; i < words.length; i++) {
     const w1 = words[i].word.toLowerCase();
-    if (FUZZY_STOP_WORDS.has(w1) || /^\d+$/.test(w1)) continue;
+    if (/^\d+$/.test(w1)) continue;
+    const isContextualShortOrStop =
+      w1.length < 4 || CONTEXTUAL_STRENGTH_PAIRED_TOKENS.has(w1);
+    if (FUZZY_STOP_WORDS.has(w1) && !isContextualShortOrStop) continue;
 
-    // Build 1-word, 2-word joined, and 3-word windows
-    const windows: Array<{ joinedAlpha: string; numSuffix: string | null; surface: string; start: number; end: number }> = [];
+    const prev1 = i > 0 ? words[i - 1].word.toLowerCase() : '';
+    if (PATIENT_OR_NEGATION_PREV_WORDS.has(prev1)) continue;
 
-    if (!/^\d+$/.test(w1)) {
-      const nextIsNum = i + 1 < words.length && /^\d+$/.test(words[i + 1].word);
-      windows.push({
-        joinedAlpha: w1,
-        numSuffix: nextIsNum ? words[i + 1].word : null,
-        surface: nextIsNum
-          ? `${words[i].word} ${words[i + 1].word}`
-          : words[i].word,
-        start: words[i].start,
-        end: nextIsNum ? words[i + 1].end : words[i].end,
-      });
-    }
+    const hasMedCueBefore = words
+      .slice(Math.max(0, i - 5), i)
+      .some(
+        (w) =>
+          MED_ACTION_CONTEXT_WORDS.has(w.word.toLowerCase()) ||
+          MED_FORMULATION_CONTEXT_WORDS.has(w.word.toLowerCase())
+      );
 
-    if (i + 1 < words.length && !/^\d+$/.test(words[i + 1].word) && !FUZZY_STOP_WORDS.has(words[i + 1].word.toLowerCase())) {
+    const windows: Array<{
+      joinedAlpha: string;
+      numSuffix: string | null;
+      afterNumIdx: number;
+      surface: string;
+      start: number;
+      end: number;
+      isSingleToken: boolean;
+    }> = [];
+
+    const w1NextIsNum = i + 1 < words.length && /^\d+$/.test(words[i + 1].word);
+    windows.push({
+      joinedAlpha: w1,
+      numSuffix: w1NextIsNum ? words[i + 1].word : null,
+      afterNumIdx: w1NextIsNum ? i + 2 : i + 1,
+      surface: w1NextIsNum ? `${words[i].word} ${words[i + 1].word}` : words[i].word,
+      start: words[i].start,
+      end: w1NextIsNum ? words[i + 1].end : words[i].end,
+      isSingleToken: true,
+    });
+
+    if (
+      w1.length >= 2 &&
+      !FUZZY_STOP_WORDS.has(w1) &&
+      i + 1 < words.length &&
+      !/^\d+$/.test(words[i + 1].word) &&
+      !FUZZY_STOP_WORDS.has(words[i + 1].word.toLowerCase())
+    ) {
       const joined2 = `${w1}${words[i + 1].word.toLowerCase()}`;
       const thirdIsNum = i + 2 < words.length && /^\d+$/.test(words[i + 2].word);
       windows.push({
         joinedAlpha: joined2,
         numSuffix: thirdIsNum ? words[i + 2].word : null,
+        afterNumIdx: thirdIsNum ? i + 3 : i + 2,
         surface: thirdIsNum
           ? `${words[i].word} ${words[i + 1].word} ${words[i + 2].word}`
           : `${words[i].word} ${words[i + 1].word}`,
         start: words[i].start,
         end: thirdIsNum ? words[i + 2].end : words[i + 1].end,
+        isSingleToken: false,
       });
     }
 
     for (const win of windows) {
-      if (win.joinedAlpha.length < 4) continue;
+      if (win.joinedAlpha.length < 2) continue;
+      if (
+        normalizedNumsText === rawText &&
+        exactHits.some((e) => spansOverlap(win.start, win.end, e.start, e.end))
+      ) {
+        continue;
+      }
+
+      const trailingWords = words.slice(win.afterNumIdx, win.afterNumIdx + 3);
+      const immediateNext = trailingWords[0]?.word.toLowerCase() || '';
+      const hasUnitOrMeasureRightAfter = DOSE_UNIT_OR_MEASURE_FOLLOW_WORDS.has(immediateNext);
+      const hasFormulationCueAfter = trailingWords.some((w) =>
+        MED_FORMULATION_CONTEXT_WORDS.has(w.word.toLowerCase())
+      );
+      const hasStrengthToken = Boolean(win.numSuffix);
+
+      // Never overwrite clearly distinct generic outpatient drugs (e.g. Metformin 650, Ibuprofen 650).
+      if (win.isSingleToken && KNOWN_DISTINCT_GENERIC_ROOTS.has(win.joinedAlpha)) {
+        continue;
+      }
+
+      // Guard: 2-char prefixes ("do") and ambiguous words ("total") require an explicit brand
+      // strength number; 3-char words without a number ("dlo") require clear medication context.
+      if (
+        win.isSingleToken &&
+        (win.joinedAlpha.length < 3 ||
+          CONTEXTUAL_STRENGTH_PAIRED_TOKENS.has(win.joinedAlpha) ||
+          NON_DRUG_SHORT_WORDS.has(win.joinedAlpha))
+      ) {
+        if (!hasStrengthToken || hasUnitOrMeasureRightAfter) {
+          continue;
+        }
+        if (win.joinedAlpha === 'do' && /^(?:not|you|we|they|i|it|no|this|that)$/i.test(immediateNext)) {
+          continue;
+        }
+        if (!hasMedCueBefore && !hasFormulationCueAfter && words.length > 4) {
+          continue;
+        }
+      } else if (win.isSingleToken && win.joinedAlpha.length === 3 && !hasStrengthToken) {
+        if (!hasMedCueBefore && !hasFormulationCueAfter) {
+          continue;
+        }
+      }
+
       const winPhonetic = phoneticNormalizeWord(win.joinedAlpha);
+      const entryBest = new Map<string, { result: BrandMatchResult; score: number }>();
 
       for (const entry of INDIAN_DRUG_DICTIONARY) {
         if (entry.fuzzyEligible === false) continue;
 
         for (const alias of entry.aliases) {
           const aliasParts = alias.toLowerCase().split(/\s+/);
-          const aliasNum = aliasParts.length > 1 && /^\d+$/.test(aliasParts[aliasParts.length - 1])
-            ? aliasParts[aliasParts.length - 1]
-            : null;
+          const aliasNum =
+            aliasParts.length > 1 && /^\d+$/.test(aliasParts[aliasParts.length - 1])
+              ? aliasParts[aliasParts.length - 1]
+              : null;
           const aliasAlpha = aliasNum ? aliasParts.slice(0, -1).join('') : aliasParts.join('');
 
-          if (aliasAlpha.length < 4) continue;
+          if (aliasAlpha.length < 3) continue;
           if (aliasNum && win.numSuffix !== aliasNum) continue;
-          if (win.joinedAlpha[0] !== aliasAlpha[0]) continue;
 
-          const maxAllowedDist = aliasAlpha.length >= 7 ? 2 : 1;
-          const distRaw = editDistance(win.joinedAlpha, aliasAlpha);
-          const distPhonetic = editDistance(winPhonetic, phoneticNormalizeWord(aliasAlpha));
-          const effectiveDist = Math.min(distRaw, distPhonetic);
+          const aliasPhonetic = phoneticNormalizeWord(aliasAlpha);
+          const distRaw = damerauEditDistance(win.joinedAlpha, aliasAlpha);
+          const distPhonetic = damerauEditDistance(winPhonetic, aliasPhonetic);
+          const sameStrictInitial = win.joinedAlpha[0] === aliasAlpha[0];
 
-          if (effectiveDist <= maxAllowedDist) {
-            const rankScore = (aliasNum ? 10 : 0) + (10 - effectiveDist * 3) + aliasAlpha.length * 0.1;
-            if (!bestFuzzy || rankScore > bestFuzzy.score) {
-              const fixedStrength = entry.fixedStrengths?.[alias.toLowerCase()];
-              const spokenIsBrand = isBrandAlias(entry, alias);
-              bestFuzzy = {
-                score: rankScore,
-                result: {
-                  entry,
-                  matchedAlias: alias,
-                  matchedSurfaceText: win.surface,
-                  brandSpoken: spokenIsBrand ? formatBrandLabel(alias, alias) : undefined,
-                  fixedStrength,
-                  isFuzzyMatch: true,
-                  start: win.start,
-                  end: win.end,
-                },
-              };
-            }
+          const isUnnumberedShortPhoneticExact =
+            !aliasNum &&
+            win.joinedAlpha.length === 3 &&
+            win.isSingleToken &&
+            !NON_DRUG_SHORT_WORDS.has(win.joinedAlpha) &&
+            distRaw === 1 &&
+            distPhonetic === 0 &&
+            sameStrictInitial &&
+            (hasMedCueBefore || hasFormulationCueAfter);
+
+          // If contextual/short word (<4 chars or stop-overlap), demand an explicit matching
+          // brand strength number OR unambiguous 3-char phonetic exact hit in medication context.
+          if (
+            win.isSingleToken &&
+            (win.joinedAlpha.length < 4 || CONTEXTUAL_STRENGTH_PAIRED_TOKENS.has(win.joinedAlpha)) &&
+            (!aliasNum || win.numSuffix !== aliasNum) &&
+            !isUnnumberedShortPhoneticExact
+          ) {
+            continue;
+          }
+
+          const samePhoneticInitial =
+            Boolean(winPhonetic) && Boolean(aliasPhonetic) && winPhonetic[0] === aliasPhonetic[0];
+          const isPrefixOfAlias =
+            aliasAlpha.startsWith(win.joinedAlpha) && win.joinedAlpha.length >= 2;
+          const lcsLen = longestCommonSubstringLen(win.joinedAlpha, aliasAlpha);
+          const lcsRatio = lcsLen / Math.max(1, aliasAlpha.length);
+          const hasSharedCoreWithExactStrength =
+            aliasAlpha.length >= 4 &&
+            lcsLen >= 3 &&
+            lcsRatio >= 0.7 &&
+            Boolean(aliasNum && win.numSuffix === aliasNum) &&
+            !hasUnitOrMeasureRightAfter &&
+            (hasMedCueBefore || hasFormulationCueAfter);
+
+          if (
+            !sameStrictInitial &&
+            !(
+              samePhoneticInitial &&
+              distPhonetic <= 1 &&
+              ((aliasNum && win.numSuffix === aliasNum) || hasMedCueBefore || hasFormulationCueAfter)
+            ) &&
+            !hasSharedCoreWithExactStrength
+          ) {
+            continue;
+          }
+
+          const maxLen = Math.max(win.joinedAlpha.length, aliasAlpha.length);
+          const phMaxLen = Math.max(1, winPhonetic.length, aliasPhonetic.length);
+          const charSim = Math.max(0, 1 - distRaw / maxLen);
+          const phSim = Math.max(0, 1 - distPhonetic / phMaxLen);
+
+          const maxRawDist =
+            win.joinedAlpha.length < 4 || CONTEXTUAL_STRENGTH_PAIRED_TOKENS.has(win.joinedAlpha)
+              ? 3
+              : aliasAlpha.length >= 8
+              ? 3
+              : aliasAlpha.length >= 6
+              ? 2
+              : 1;
+
+          if (
+            !hasSharedCoreWithExactStrength &&
+            distRaw > maxRawDist &&
+            !(distPhonetic <= 1 && ((aliasNum && win.numSuffix === aliasNum) || isPrefixOfAlias))
+          ) {
+            continue;
+          }
+          if (!hasSharedCoreWithExactStrength && Math.min(distRaw, distPhonetic) > 2 && !isPrefixOfAlias) {
+            continue;
+          }
+
+          const prefixBoost = isPrefixOfAlias ? 0.18 : sameStrictInitial ? 0.08 : 0.03;
+          const coreOverlapBoost = hasSharedCoreWithExactStrength ? lcsRatio * 0.28 : 0;
+          const strengthBoost = aliasNum && win.numSuffix === aliasNum ? 0.34 : 0;
+          const contextBoost =
+            (hasMedCueBefore ? 0.08 : 0) + (hasFormulationCueAfter ? 0.12 : 0);
+
+          const score =
+            charSim * 0.42 +
+            phSim * 0.58 +
+            prefixBoost +
+            coreOverlapBoost +
+            strengthBoost +
+            contextBoost;
+
+          const fixedStrength = entry.fixedStrengths?.[alias.toLowerCase()];
+          const spokenIsBrand = isBrandAlias(entry, alias);
+          const prev = entryBest.get(entry.id);
+          if (!prev || score > prev.score) {
+            entryBest.set(entry.id, {
+              score,
+              result: {
+                entry,
+                matchedAlias: alias,
+                matchedSurfaceText: win.surface,
+                brandSpoken: spokenIsBrand ? formatBrandLabel(alias, alias) : undefined,
+                fixedStrength,
+                isFuzzyMatch: true,
+                start: win.start,
+                end: win.end,
+              },
+            });
           }
         }
+      }
+
+      const ranked = Array.from(entryBest.values()).sort((a, b) => b.score - a.score);
+      const best = ranked[0];
+      const second = ranked[1];
+      if (!best) continue;
+
+      const margin = second ? best.score - second.score : 1;
+      if (best.score >= 0.72 && margin >= 0.08) {
+        fuzzyCandidates.push(best);
       }
     }
   }
 
-  return bestFuzzy ? bestFuzzy.result : null;
+  fuzzyCandidates.sort((a, b) => b.score - a.score);
+  const selected: BrandMatchResult[] = [...exactHits];
+  for (const fc of fuzzyCandidates) {
+    if (!selected.some((s) => spansOverlap(fc.result.start, fc.result.end, s.start, s.end))) {
+      selected.push(fc.result);
+    }
+  }
+
+  return selected.sort((a, b) => a.start - b.start);
+}
+
+/**
+ * Matches Indian drug brands, generic molecules, or EMS shorthand from clinical prose
+ * with exact matching first and bounded offline fuzzy tolerance for STT typos
+ * (e.g. "dollow 650" -> Dolo 650, "eco sprint 75" -> Ecosprin 75, "pan forty" -> Pan 40).
+ */
+export function matchIndianDrugDictionary(rawText: string): BrandMatchResult | null {
+  const matches = findAllIndianDrugMatches(rawText);
+  if (matches.length === 0) return null;
+  // Preserve prior exact-first precedence when a single primary match is requested
+  const exact = matches.find((m) => !m.isFuzzyMatch);
+  return exact || matches[0];
 }
 
 export interface NegatedDrugExtraction {
@@ -670,7 +1330,7 @@ export interface NegatedDrugExtraction {
 }
 
 const NEGATION_PREFIX_REGEX =
-  /\b(allergic\s+to|allergy\s+to|history\s+of\s+allergy\s+to|denied(?:\s+taking)?|not\s+given|did\s+not\s+give|didn'?t\s+give|never\s+gave|stopped(?:\s+taking)?|refused|withheld|contraindicated(?:\s+for)?|no(?:\s+history\s+of)?)\s+([a-z0-9][a-z0-9\s+.%-]{1,42}?)(?=(?:\s*(?:,|;|\.|(?:\b(?:but|and\s+(?:gave|administered|started|given)|gave|administered|started)\b)))|$)/gi;
+  /\b(allergic\s+to|allergy\s+to|history\s+of\s+allergy\s+to|denied(?:\s+taking)?|(?:do|did)\s+not\s+give|don'?t\s+give|didn'?t\s+give|never\s+gave|not\s+give(?:n)?|stopped(?:\s+taking)?|refused|withheld|contraindicated(?:\s+for)?|no(?:\s+history\s+of)?)\s+([a-z0-9][a-z0-9\s+.%-]{1,42}?)(?=(?:\s*(?:,|;|\.|(?:\b(?:but|and\s+(?:gave|administered|started|given)|gave|administered|started)\b)))|$)/gi;
 
 const NEGATION_SUFFIX_REGEX =
   /\b([a-z0-9][a-z0-9.-]+(?:\s+\d{2,3})?)\s+(?:was\s+)?(not\s+given|stopped|withheld|denied|refused)\b/gi;

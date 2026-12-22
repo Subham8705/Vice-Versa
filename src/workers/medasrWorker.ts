@@ -4,6 +4,7 @@ import {
   readCachedMedAsrAssetBuffer,
 } from '../lib/medasrAssets';
 import type { MedAsrProgressInfo } from '../lib/medasrTypes';
+import { stripVerifiedNonSpeechTags } from '../lib/transcriptSanitizer';
 
 interface WorkerContext {
   postMessage: (message: unknown) => void;
@@ -84,9 +85,9 @@ async function importScriptAsModule(source: string): Promise<Record<string, unkn
 }
 
 function formatMedAsrTranscript(rawText: string): string {
-  return rawText
-    .replace(/<(?:blk|unk)>/gi, ' ')
-    .replace(/\[BLANK\]/gi, ' ')
+  const withPunctuation = rawText
+    .replace(/\u2581/g, ' ')
+    .replace(/<(?:blk|unk|s|\/s)>/gi, ' ')
     .replace(/\{new paragraph\}|\{new line\}/gi, '\n')
     .replace(/\{period\}/gi, '.')
     .replace(/\{comma\}/gi, ',')
@@ -94,11 +95,9 @@ function formatMedAsrTranscript(rawText: string): string {
     .replace(/\{semicolon\}/gi, ';')
     .replace(/\{question mark\}/gi, '?')
     .replace(/\{exclamation (?:mark|point)\}/gi, '!')
-    .replace(/\{(?:hyphen|dash)\}/gi, '-')
-    .replace(/\s+([.,:;?!])/g, '$1')
-    .replace(/[ \t]{2,}/g, ' ')
-    .replace(/\n[ \t]+/g, '\n')
-    .trim();
+    .replace(/\{(?:hyphen|dash)\}/gi, '-');
+
+  return stripVerifiedNonSpeechTags(withPunctuation);
 }
 
 async function createMedAsrRecognizer(): Promise<OfflineRecognizerLike> {

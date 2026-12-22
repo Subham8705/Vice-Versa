@@ -1,11 +1,21 @@
 import {
   MEDASR_SAMPLE_RATE,
+  MIN_RECORDING_DURATION_SEC,
+  MIN_SPEECH_PEAK_AMPLITUDE,
+  blendLeadInWithRecordedSpeech,
   encodeMono16kWav,
+  normalizeSpeechBufferForAsr,
   prepareMono16kAudio,
 } from './audioPipeline';
+import {
+  describeActiveAudioStream,
+  getPreferredMicDeviceId,
+  openPreferredAudioStream,
+} from './audioInputDevice';
 import { MEDASR_MODEL_ID } from './medasrAssets';
 import { getMedAsrTransport } from './medasrTransport';
 import {
+  createFallbackRmsSession,
   startDenoisedMicCapture,
   type DenoiserCaptureSession,
 } from './noiseSuppression';
@@ -17,10 +27,19 @@ import type {
 export { encodeMono16kWav, MEDASR_SAMPLE_RATE };
 export type { MedAsrReadinessSnapshot, MedAsrTranscriptionResult };
 
+export interface StartRecordingOptions {
+  existingRawStream?: MediaStream;
+  keepRawStreamOnFinish?: boolean;
+  consumeLeadInSamples?: () => Float32Array | null;
+  onRecorderStarted?: () => void;
+}
+
 // Allow DeepFilterNet3's ~71 ms buffered processing delay to flush into MediaRecorder on stop.
 const DENOISER_TAIL_FLUSH_MS = 90;
 
 let activeRawStream: MediaStream | null = null;
+let ownsActiveRawStream = true;
+let activeConsumeLeadIn: (() => Float32Array | null) | null = null;
 let activeCaptureSession: DenoiserCaptureSession | null = null;
 let activeRecorder: MediaRecorder | null = null;
 let recordedChunks: BlobPart[] = [];
@@ -124,39 +143,59 @@ export async function checkMedAsrReady(): Promise<boolean> {
   return getMedAsrTransport().checkHealth();
 }
 
+export function getActiveRecordingRmsLevel(): number | null {
+  return activeCaptureSession?.getRmsLevel?.() ?? null;
+}
+
+export function getActiveRecordingDeviceLabel(): string | null {
+  return describeActiveAudioStream(activeRawStream)?.label ?? null;
+}
+
 /**
  * Starts a clean mono microphone capture kept completely on-device, inserting
  * DeepFilterNet3 noise suppression when available and falling back to raw audio.
+ * Supports reusing an already-open shared MediaStream from opt-in wake standby.
  */
-export async function startRecording(): Promise<void> {
-  if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-    throw new Error('Microphone recording is not supported in this browser.');
-  }
-
+export async function startRecording(options?: StartRecordingOptions): Promise<void> {
   if (typeof MediaRecorder === 'undefined') {
     throw new Error(
       'Voice recording is not supported on this device — type your note instead.'
     );
   }
 
+  const providedStream = options?.existingRawStream ?? null;
+  if (!providedStream && (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia)) {
+    throw new Error('Microphone recording is not supported in this browser.');
+  }
+
   cancelRecording();
   const generation = captureGeneration;
 
-  const rawStream = await navigator.mediaDevices.getUserMedia({
-    audio: {
-      channelCount: 1,
-      echoCancellation: true,
-      noiseSuppression: true,
-      autoGainControl: true,
-    },
-  });
+  let rawStream: MediaStream;
+  const keepRawStream = Boolean(options?.keepRawStreamOnFinish && providedStream);
+
+  if (providedStream) {
+    const hasLiveAudio = providedStream
+      .getAudioTracks()
+      .some((track) => track.readyState === 'live');
+    if (!hasLiveAudio) {
+      throw new Error('Shared microphone stream is no longer active.');
+    }
+    rawStream = providedStream;
+  } else {
+    rawStream = await openPreferredAudioStream(getPreferredMicDeviceId());
+  }
 
   if (generation !== captureGeneration) {
-    stopStreamTracks(rawStream);
+    if (!keepRawStream) {
+      stopStreamTracks(rawStream);
+    }
     throw new Error('Recording cancelled.');
   }
 
   activeRawStream = rawStream;
+  ownsActiveRawStream = !keepRawStream;
+  activeConsumeLeadIn = options?.consumeLeadInSamples ?? null;
 
   let captureSession = await startDenoisedMicCapture(rawStream, {
     isCancelled: () => generation !== captureGeneration,
@@ -164,9 +203,13 @@ export async function startRecording(): Promise<void> {
 
   if (generation !== captureGeneration) {
     await captureSession.dispose();
-    stopStreamTracks(rawStream);
+    if (!keepRawStream) {
+      stopStreamTracks(rawStream);
+    }
     if (activeRawStream === rawStream) {
       activeRawStream = null;
+      ownsActiveRawStream = true;
+      activeConsumeLeadIn = null;
     }
     throw new Error('Recording cancelled.');
   }
@@ -175,6 +218,7 @@ export async function startRecording(): Promise<void> {
 
   try {
     activeRecorder = createStartedRecorder(captureSession.stream);
+    options?.onRecorderStarted?.();
   } catch (err) {
     if (captureSession.denoiserApplied) {
       console.warn(
@@ -182,20 +226,22 @@ export async function startRecording(): Promise<void> {
         err
       );
       await captureSession.dispose();
-      captureSession = {
-        stream: rawStream,
-        denoiserApplied: false,
-        fallbackReason: err instanceof Error ? err.message : String(err),
-        wasOverloaded: () => false,
-        dispose: async () => undefined,
-      };
+      captureSession = createFallbackRmsSession(
+        rawStream,
+        err instanceof Error ? err.message : String(err)
+      );
       activeCaptureSession = captureSession;
 
       try {
         activeRecorder = createStartedRecorder(rawStream);
+        options?.onRecorderStarted?.();
       } catch (rawErr) {
-        stopStreamTracks(rawStream);
+        if (!keepRawStream) {
+          stopStreamTracks(rawStream);
+        }
         activeRawStream = null;
+        ownsActiveRawStream = true;
+        activeConsumeLeadIn = null;
         activeCaptureSession = null;
         activeRecorder = null;
         recordedChunks = [];
@@ -203,8 +249,12 @@ export async function startRecording(): Promise<void> {
         throw rawErr;
       }
     } else {
-      stopStreamTracks(rawStream);
+      if (!keepRawStream) {
+        stopStreamTracks(rawStream);
+      }
       activeRawStream = null;
+      ownsActiveRawStream = true;
+      activeConsumeLeadIn = null;
       activeCaptureSession = null;
       activeRecorder = null;
       recordedChunks = [];
@@ -237,8 +287,12 @@ export function cancelRecording(): void {
     void session.dispose();
   }
 
-  stopStreamTracks(activeRawStream);
+  if (ownsActiveRawStream) {
+    stopStreamTracks(activeRawStream);
+  }
   activeRawStream = null;
+  ownsActiveRawStream = true;
+  activeConsumeLeadIn = null;
   recordedChunks = [];
   recorderMimeType = '';
 }
@@ -250,6 +304,8 @@ export function cancelRecording(): void {
 export async function stopAndTranscribe(): Promise<MedAsrTranscriptionResult> {
   const recorder = activeRecorder;
   const rawStream = activeRawStream;
+  const shouldStopRawTracks = ownsActiveRawStream;
+  const consumeLeadIn = activeConsumeLeadIn;
   const captureSession = activeCaptureSession;
   const generation = captureGeneration;
 
@@ -272,6 +328,8 @@ export async function stopAndTranscribe(): Promise<MedAsrTranscriptionResult> {
         const mime = recorderMimeType || 'audio/webm';
         activeRecorder = null;
         activeRawStream = null;
+        ownsActiveRawStream = true;
+        activeConsumeLeadIn = null;
         activeCaptureSession = null;
         recordedChunks = [];
         recorderMimeType = '';
@@ -288,6 +346,8 @@ export async function stopAndTranscribe(): Promise<MedAsrTranscriptionResult> {
       recorder.onerror = () => {
         activeRecorder = null;
         activeRawStream = null;
+        ownsActiveRawStream = true;
+        activeConsumeLeadIn = null;
         activeCaptureSession = null;
         recordedChunks = [];
         recorderMimeType = '';
@@ -302,12 +362,16 @@ export async function stopAndTranscribe(): Promise<MedAsrTranscriptionResult> {
     });
   } finally {
     await captureSession?.dispose().catch(() => undefined);
-    stopStreamTracks(rawStream);
+    if (shouldStopRawTracks) {
+      stopStreamTracks(rawStream);
+    }
     if (activeCaptureSession === captureSession) {
       activeCaptureSession = null;
     }
     if (activeRawStream === rawStream) {
       activeRawStream = null;
+      ownsActiveRawStream = true;
+      activeConsumeLeadIn = null;
     }
   }
 
@@ -315,39 +379,59 @@ export async function stopAndTranscribe(): Promise<MedAsrTranscriptionResult> {
     denoiser: captureSession?.denoiserApplied ? 'deepfilternet3' : 'raw-fallback',
     fallbackReason: captureSession?.fallbackReason ?? null,
     overloaded: captureSession?.wasOverloaded() ?? false,
+    inputDevice: describeActiveAudioStream(rawStream),
   });
 
   const prepared = await prepareMono16kAudio(recordedBlob);
-  if (prepared.isSilent) {
+  const leadInSamples = consumeLeadIn ? consumeLeadIn() : null;
+
+  let samples = prepared.samples;
+  let durationSec = prepared.durationSec;
+  let isSilent = prepared.isSilent;
+
+  if (leadInSamples && leadInSamples.length > 0) {
+    samples = blendLeadInWithRecordedSpeech(leadInSamples, prepared.samples);
+    durationSec = samples.length / MEDASR_SAMPLE_RATE;
+
+    let peak = 0;
+    for (let i = 0; i < samples.length; i += 1) {
+      const abs = Math.abs(samples[i]);
+      if (abs > peak) {
+        peak = abs;
+      }
+    }
+    isSilent = durationSec < MIN_RECORDING_DURATION_SEC || peak < MIN_SPEECH_PEAK_AMPLITUDE;
+  }
+
+  if (isSilent) {
     return {
       text: '',
       latencyMs: 0,
-      durationSec: prepared.durationSec,
+      durationSec,
       model: MEDASR_MODEL_ID,
     };
   }
 
+  samples = normalizeSpeechBufferForAsr(samples);
+
   const transport = getMedAsrTransport();
   if (transport.transcribeSamples) {
-    const response = await transport.transcribeSamples(
-      prepared.samples,
-      prepared.sampleRate
-    );
+    const response = await transport.transcribeSamples(samples, prepared.sampleRate);
     return {
       text: response.text,
       latencyMs: response.latencyMs,
-      durationSec: response.durationSec ?? prepared.durationSec,
+      durationSec: response.durationSec ?? durationSec,
       model: response.model,
     };
   }
 
   if (transport.transcribeWav) {
-    const wavBlob = encodeMono16kWav(prepared.samples, prepared.sampleRate);
+    const wavBlob = encodeMono16kWav(samples, prepared.sampleRate);
     const response = await transport.transcribeWav(wavBlob);
     return {
       text: response.text,
       latencyMs: response.latencyMs,
-      durationSec: response.durationSec ?? prepared.durationSec,
+      durationSec: response.durationSec ?? durationSec,
       model: response.model,
     };
   }
