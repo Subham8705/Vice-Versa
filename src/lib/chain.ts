@@ -1,17 +1,25 @@
 import type { ChainVerificationResult, ConfirmedRecord } from './types';
+import { sha256BytesFallback } from './aesGcmFallback';
 
 export const GENESIS_HASH = '0000000000000000000000000000000000000000000000000000000000000000';
 
 /**
- * Computes SHA-256 hash using Web Crypto API (crypto.subtle).
- * Fully offline, standard compliant, fast.
+ * Computes SHA-256 hash using Web Crypto API (crypto.subtle) with pure-TS fallback
+ * for non-HTTPS LAN browser origins.
  */
 export async function sha256(message: string): Promise<string> {
   const encoder = new TextEncoder();
   const data = encoder.encode(message);
-  const hashBuffer = await crypto.subtle.digest('SHA-256', data);
-  const hashArray = Array.from(new Uint8Array(hashBuffer));
-  return hashArray.map((b) => b.toString(16).padStart(2, '0')).join('');
+  let bytes: Uint8Array;
+  if (globalThis.crypto?.subtle) {
+    const hashBuffer = await globalThis.crypto.subtle.digest('SHA-256', data);
+    bytes = new Uint8Array(hashBuffer);
+  } else {
+    bytes = sha256BytesFallback(data);
+  }
+  return Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
 }
 
 /**

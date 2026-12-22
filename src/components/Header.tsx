@@ -1,20 +1,23 @@
 import React from 'react';
-import { Wifi, WifiOff, Activity, Ambulance, MonitorDot, Stethoscope, Menu, X } from 'lucide-react';
+import { Wifi, WifiOff, Activity, LogOut, Menu, X, ShieldCheck, AlertTriangle } from 'lucide-react';
 import { useNetworkStatus } from '../lib/useNetworkStatus';
+import type { AuthenticatedUser } from '../lib/authClient';
 import type { ViewMode } from '../lib/types';
 
 interface HeaderProps {
   viewMode: ViewMode;
-  onSelectViewMode: (mode: ViewMode) => void;
-  hasIncomingAlert?: boolean;
+  authenticatedUser?: AuthenticatedUser | null;
+  needsReverification?: boolean;
+  onLogout?: () => void;
   isSidebarOpen?: boolean;
   onToggleSidebar?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
   viewMode,
-  onSelectViewMode,
-  hasIncomingAlert,
+  authenticatedUser,
+  needsReverification = false,
+  onLogout,
   isSidebarOpen = false,
   onToggleSidebar,
 }) => {
@@ -96,61 +99,49 @@ export const Header: React.FC<HeaderProps> = ({
           </div>
         </div>
 
-        {/* Center Segmented Care Setting Switch */}
-        <div className="flex items-center">
-          <div
-            id="view-mode-toggle"
-            className={`flex items-center p-1 rounded-2xl border transition-all ${
-              isHospital
-                ? 'bg-[#0C121E] border-white/[0.08] shadow-inner'
-                : 'bg-slate-100/90 border-slate-200/80 shadow-inner'
-            }`}
-          >
-            <button
-              id="toggle-view-paramedic"
-              onClick={() => onSelectViewMode('paramedic')}
-              className={`px-2.5 sm:px-3.5 py-1.5 rounded-xl text-xs font-semibold transition-all duration-200 flex items-center gap-1.5 min-h-[32px] ${
-                viewMode === 'paramedic'
-                  ? 'bg-white text-teal-800 shadow-sm ring-1 ring-slate-200/80 font-bold'
-                  : isHospital
-                  ? 'text-slate-400 hover:text-slate-200'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              <Ambulance className={`w-3.5 h-3.5 ${viewMode === 'paramedic' ? 'text-teal-600' : ''}`} />
-              <span className="hidden sm:inline">Paramedic</span>
-              <span className="sm:hidden">Medic</span>
-            </button>
-
-            <button
-              id="toggle-view-hospital"
-              onClick={() => onSelectViewMode('hospital')}
-              className={`px-2.5 sm:px-3.5 py-1.5 rounded-xl text-xs font-semibold transition-all duration-200 flex items-center gap-1.5 relative min-h-[32px] ${
-                viewMode === 'hospital'
-                  ? 'bg-gradient-to-r from-teal-500/20 to-cyan-500/15 text-teal-200 shadow-sm ring-1 ring-teal-400/40 font-bold'
-                  : isHospital
-                  ? 'text-slate-400 hover:text-slate-200'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              <MonitorDot className={`w-3.5 h-3.5 ${viewMode === 'hospital' ? 'text-teal-300' : 'text-teal-600'}`} />
-              <span className="hidden sm:inline">Emergency Dept</span>
-              <span className="sm:hidden">ED Bay</span>
-              {hasIncomingAlert && (
-                <span className="flex h-2.5 w-2.5 absolute -top-0.5 -right-0.5">
-                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-75" />
-                  <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-amber-400" />
-                </span>
-              )}
-            </button>
-          </div>
-        </div>
-
-        {/* Right Clinical Context & Minimal Signal Indicator */}
+        {/* Authenticated User & Role Identity */}
         <div className="flex items-center gap-2 flex-shrink-0">
+          {authenticatedUser && (
+            <div
+              id="header-user-identity"
+              className={`hidden sm:flex items-center gap-2 px-3 py-1.5 rounded-xl border text-xs ${
+                isHospital
+                  ? 'bg-white/[0.04] border-white/[0.1] text-slate-200'
+                  : 'bg-slate-50 border-slate-200 text-slate-800'
+              }`}
+            >
+              <ShieldCheck className="w-3.5 h-3.5 text-teal-500 shrink-0" />
+              <span className="font-semibold truncate max-w-[140px]">
+                {authenticatedUser.fullName}
+              </span>
+              <span
+                className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-full ${
+                  authenticatedUser.role === 'ED'
+                    ? 'bg-teal-500/20 text-teal-300 border border-teal-500/30'
+                    : 'bg-teal-100 text-teal-800 border border-teal-200'
+                }`}
+              >
+                {authenticatedUser.role === 'ED' ? 'Emergency Dept' : 'Paramedic'}
+              </span>
+              <span className="hidden lg:inline font-mono text-[10px] text-slate-400">
+                {authenticatedUser.organisationId}
+              </span>
+            </div>
+          )}
+
+          {needsReverification && (
+            <div
+              title="Offline cached session — reconnect to verify account and sync with hospital"
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-amber-500/15 text-amber-500 border border-amber-500/30"
+            >
+              <AlertTriangle className="w-3.5 h-3.5" />
+              <span className="hidden md:inline">Re-verify online</span>
+            </div>
+          )}
+
           <div
             id="status-pill"
-            className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-full text-[11px] font-semibold border transition-all ${
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-[11px] font-semibold border transition-all ${
               isHospital
                 ? isOnline
                   ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/25'
@@ -159,7 +150,7 @@ export const Header: React.FC<HeaderProps> = ({
                 ? 'bg-emerald-50/90 text-emerald-800 border-emerald-200/80'
                 : 'bg-amber-50 text-amber-800 border-amber-200'
             }`}
-            title={isOnline ? 'Connected to hospital dispatch' : 'No cellular signal — entries saved'}
+            title={isOnline ? 'Connected' : 'Offline — local capture preserved'}
           >
             <span
               className={`w-1.5 h-1.5 rounded-full ${
@@ -174,22 +165,26 @@ export const Header: React.FC<HeaderProps> = ({
             ) : (
               <span className="flex items-center gap-1">
                 <WifiOff className="w-3.5 h-3.5 text-amber-500" />
-                <span className="hidden sm:inline">No Signal</span>
+                <span className="hidden sm:inline">Offline</span>
               </span>
             )}
           </div>
 
-          <div
-            id="hlc-sync-badge"
-            className={`hidden md:flex items-center gap-1.5 text-[11px] font-semibold px-3 py-1.5 rounded-full border transition-all ${
-              isHospital
-                ? 'bg-white/[0.04] border-white/[0.1] text-teal-300'
-                : 'bg-teal-50/80 border-teal-200/80 text-teal-800'
-            }`}
-          >
-            <Stethoscope className={`w-3.5 h-3.5 ${isHospital ? 'text-teal-400' : 'text-teal-600'}`} />
-            <span>{isHospital ? 'Trauma Bay 1' : 'MEDIC-04'}</span>
-          </div>
+          {onLogout && (
+            <button
+              id="btn-logout"
+              type="button"
+              onClick={onLogout}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors ${
+                isHospital
+                  ? 'bg-white/[0.06] hover:bg-rose-500/20 text-slate-200 hover:text-rose-200 border-white/[0.12]'
+                  : 'bg-white hover:bg-rose-50 text-slate-700 hover:text-rose-700 border-slate-200'
+              }`}
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Logout</span>
+            </button>
+          )}
         </div>
       </div>
     </header>

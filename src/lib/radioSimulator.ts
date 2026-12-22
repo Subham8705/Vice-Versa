@@ -248,7 +248,7 @@ export class BroadcastChannelRadioTransport implements IRadioTransport {
       };
     }
 
-    // Dispatch over BroadcastChannel + in-process listeners
+    // Dispatch over BroadcastChannel + in-process listeners (same device)
     if (radioBc) {
       try {
         radioBc.postMessage({ type: 'RADIO_COMPACT_ALERT', alert });
@@ -257,6 +257,35 @@ export class BroadcastChannelRadioTransport implements IRadioTransport {
       }
     }
     inProcessRadioListeners.forEach((fn) => fn(alert));
+
+    // Also relay over HTTP /api/radio/alert so a second physical device (e.g. Android ED) receives it
+    if (
+      typeof fetch === 'function' &&
+      typeof window !== 'undefined' &&
+      window.location.origin !== 'null' &&
+      window.location.protocol !== 'file:'
+    ) {
+      try {
+        const payloadBytes = new TextEncoder().encode(JSON.stringify(alert)).length;
+        const resp = await fetch('/api/radio/alert', {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ alert, payloadBytes }),
+        });
+        console.info('[F2R Radio Relay] Sent compact alert:', {
+          messageId: alert.mid,
+          encounterId: alert.eid,
+          status: resp.status,
+        });
+      } catch (err) {
+        console.warn('[F2R Radio Relay] HTTP relay unavailable:', {
+          messageId: alert.mid,
+          encounterId: alert.eid,
+          error: err instanceof Error ? err.message : 'Network error',
+        });
+      }
+    }
 
     return {
       delivered: true,
@@ -375,6 +404,26 @@ export async function acknowledgeRadioAlertInED(
   const db = getDB();
   await acknowledgeIncomingEncounterInED(encounterId, acknowledgedBy);
 
+  if (
+    typeof fetch === 'function' &&
+    typeof window !== 'undefined' &&
+    window.location.origin !== 'null' &&
+    window.location.protocol !== 'file:'
+  ) {
+    fetch(`/api/radio/${encodeURIComponent(encounterId)}/ack`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    })
+      .then((r) => {
+        if (r.ok) {
+          console.info('[F2R Radio Relay] ED acknowledged alert on server:', { encounterId });
+        }
+      })
+      .catch(() => undefined);
+  }
+
   const rows = await db.radioQueue.where('encounterId').equals(encounterId).toArray();
   const target = rows.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
   if (!target) return null;
@@ -390,6 +439,49 @@ export async function acknowledgeRadioAlertInED(
   };
   await db.radioQueue.put(acked);
   return acked;
+}
+
+/**
+ * Polls `/api/radio/pending` on the ED device and imports any new simulated radio alerts
+ * sent from another physical device.
+ */
+export async function syncPendingRadioAlertsForED(): Promise<number> {
+  if (
+    typeof fetch !== 'function' ||
+    typeof window === 'undefined' ||
+    window.location.origin === 'null' ||
+    window.location.protocol === 'file:'
+  ) {
+    return 0;
+  }
+  try {
+    const resp = await fetch('/api/radio/pending', {
+      method: 'GET',
+      credentials: 'include',
+    });
+    if (!resp.ok) return 0;
+    const data = (await resp.json()) as {
+      items?: Array<{
+        messageId: string;
+        encounterId: string;
+        alert: RadioCompactAlert;
+      }>;
+    };
+    let count = 0;
+    for (const item of data.items ?? []) {
+      const res = await receiveSimulatedRadioAlertInED(item.alert);
+      if (res.accepted && !res.duplicate) {
+        count++;
+        console.info('[F2R Radio Relay] ED imported simulated radio alert:', {
+          messageId: item.messageId,
+          encounterId: item.encounterId,
+        });
+      }
+    }
+    return count;
+  } catch {
+    return 0;
+  }
 }
 
 export async function getRadioQueueItems(): Promise<RadioQueueItem[]> {

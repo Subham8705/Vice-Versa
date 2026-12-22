@@ -32,6 +32,7 @@ import {
   isInternetAvailable,
   setInternetSimulatedOnline,
   subscribeInternetQueueUpdates,
+  syncParamedicEncounterStatuses,
 } from '../lib/internetTransfer';
 import {
   DEFAULT_HOSPITAL_NAME,
@@ -57,6 +58,9 @@ import type {
   UnifiedClinicalHandoverRecord,
 } from '../lib/types';
 import { PatientQRModal } from './PatientQRModal';
+import { DeviceAuthorizationNotice } from './DeviceAuthorizationNotice';
+import { AcousticHandoverPanel } from './AcousticHandoverPanel';
+import { LoraTelemetrySimulatorPanel } from './LoraTelemetrySimulatorPanel';
 
 interface ThreeChannelTransferPanelProps {
   activePatient: PatientEncounter | null;
@@ -166,8 +170,20 @@ export const ThreeChannelTransferPanel: React.FC<ThreeChannelTransferPanelProps>
     const unsub = subscribeInternetQueueUpdates(() => {
       void refreshChannelStatus();
     });
-    return () => unsub();
-  }, [refreshChannelStatus]);
+    const pollId = setInterval(() => {
+      if (!activePatient?.encounterId) return;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      void syncParamedicEncounterStatuses(activePatient.encounterId).then((changed) => {
+        if (changed) {
+          void refreshChannelStatus();
+        }
+      });
+    }, 3000);
+    return () => {
+      unsub();
+      clearInterval(pollId);
+    };
+  }, [refreshChannelStatus, activePatient?.encounterId]);
 
   const handleToggleInternet = async () => {
     const next = !internetOnline;
@@ -352,6 +368,17 @@ export const ThreeChannelTransferPanel: React.FC<ThreeChannelTransferPanelProps>
     : 'Pending';
 
   const needsQrFallback = hasInitiated && !fullRecordAtHospital;
+  const clinicalHandoverSummary = !hasInitiated
+    ? 'Ready to hand over'
+    : reconciled || hospitalAccepted
+    ? 'Handover accepted'
+    : fullRecordAtHospital
+    ? 'Patient record delivered · Awaiting hospital review'
+    : internetItem?.status === 'FAILED'
+    ? 'Delivery failed — retry available'
+    : internetItem?.status === 'TRANSMITTING'
+    ? 'Sending patient record'
+    : 'Awaiting hospital review';
 
   return (
     <div
@@ -419,10 +446,14 @@ export const ThreeChannelTransferPanel: React.FC<ThreeChannelTransferPanelProps>
         className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2.5"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="text-xs font-bold text-slate-800">
-            Handover Progress Tracker ({activePatient?.id ?? '—'} ·{' '}
-            {activePatient?.encounterId ?? '—'})
-          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs font-bold text-slate-800">
+              Handover Progress ({activePatient?.id ?? '—'} · {activePatient?.encounterId ?? '—'})
+            </span>
+            <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-teal-50 text-teal-800 border border-teal-200">
+              {clinicalHandoverSummary}
+            </span>
+          </div>
           <div className="flex items-center gap-1.5">
             {internetItem?.status === 'QUEUED' && (
               <button
@@ -508,6 +539,24 @@ export const ThreeChannelTransferPanel: React.FC<ThreeChannelTransferPanelProps>
             {channelState?.qrStatus || (qrState ? 'Generated' : 'Ready')}
           </span>
         </div>
+      </div>
+
+      {/* Silent unless device is unauthorized / un-enrolled */}
+      <DeviceAuthorizationNotice theme="light" />
+
+      {/* Real Acoustic Modem (ggwave) + Independent Simulated LoRa Telemetry */}
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+        <AcousticHandoverPanel
+          role="paramedic"
+          theme="light"
+          activePatient={activePatient}
+          priority={priority}
+          eta={eta}
+          onAckReceivedInParamedic={() => {
+            void refreshChannelStatus();
+          }}
+        />
+        <LoraTelemetrySimulatorPanel theme="light" />
       </div>
 
       {/* QR Fallback Box (Shown whenever full record has NOT been delivered to ED) */}

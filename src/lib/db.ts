@@ -1897,6 +1897,10 @@ export async function upsertHospitalIncomingEncounter(params: {
   fullRecordHandover?: UnifiedClinicalHandoverRecord;
   radioMessageId?: string;
   payloadIntegritySha256?: string;
+  decryptionVerified?: boolean;
+  decryptionError?: string;
+  fullRecordStatus?: HospitalIncomingEncounter['fullRecordStatus'];
+  alertStatus?: HospitalIncomingEncounter['alertStatus'];
   auditEvent: string;
   auditDetail?: string;
 }): Promise<HospitalIncomingEncounter> {
@@ -1934,7 +1938,7 @@ export async function upsertHospitalIncomingEncounter(params: {
     const alertReceived =
       Boolean(existing?.alertReceived) ||
       params.receivedThrough === 'radio' ||
-      params.receivedThrough === 'internet';
+      (params.receivedThrough === 'internet' && params.status !== 'TRANSFER_FAILED');
     const fullRecordReceived = Boolean(resolvedFull);
     const hospitalAccepted =
       Boolean(existing?.hospitalAccepted) ||
@@ -1942,6 +1946,33 @@ export async function upsertHospitalIncomingEncounter(params: {
       nextStatus === 'RECONCILED';
     const reconciled =
       Boolean(existing?.reconciled) || nextStatus === 'RECONCILED';
+
+    const derivedAlertStatus: HospitalIncomingEncounter['alertStatus'] =
+      params.alertStatus ||
+      (existing?.alertAcknowledged || existing?.acknowledgedAt
+        ? 'Acknowledged'
+        : alertReceived
+        ? 'Received'
+        : params.status === 'TRANSFER_FAILED'
+        ? 'Failed'
+        : 'Pending');
+
+    const derivedFullRecordStatus: HospitalIncomingEncounter['fullRecordStatus'] =
+      params.fullRecordStatus ||
+      (fullRecordReceived
+        ? 'Received'
+        : params.status === 'TRANSFER_FAILED'
+        ? 'Failed'
+        : 'Pending');
+
+    const derivedHospitalAcceptanceStatus: HospitalIncomingEncounter['hospitalAcceptanceStatus'] =
+      reconciled
+        ? 'Reconciled'
+        : hospitalAccepted
+        ? 'Accepted'
+        : fullRecordReceived
+        ? 'Awaiting review'
+        : 'Awaiting review';
 
     const merged: HospitalIncomingEncounter = {
       encounterId: params.encounterId,
@@ -1966,6 +1997,15 @@ export async function upsertHospitalIncomingEncounter(params: {
       fullRecordReceived,
       hospitalAccepted,
       reconciled,
+      alertStatus: derivedAlertStatus,
+      fullRecordStatus: derivedFullRecordStatus,
+      hospitalAcceptanceStatus: derivedHospitalAcceptanceStatus,
+      decryptionVerified:
+        params.decryptionVerified ??
+        (fullRecordReceived ? true : existing?.decryptionVerified),
+      decryptionError: fullRecordReceived
+        ? undefined
+        : params.decryptionError ?? existing?.decryptionError,
       acknowledgedAt: existing?.acknowledgedAt,
       acknowledgedBy: existing?.acknowledgedBy,
       acceptedAt: existing?.acceptedAt,

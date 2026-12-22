@@ -523,6 +523,19 @@ export interface HospitalIncomingEncounter {
   fullRecordReceived?: boolean;
   hospitalAccepted?: boolean;
   reconciled?: boolean;
+  alertStatus?: 'Pending' | 'Sent' | 'Received' | 'Acknowledged' | 'Failed';
+  fullRecordStatus?:
+    | 'Pending'
+    | 'Uploading'
+    | 'Uploaded'
+    | 'Downloading'
+    | 'Decrypting'
+    | 'Verified'
+    | 'Received'
+    | 'Failed';
+  hospitalAcceptanceStatus?: 'Awaiting review' | 'Under review' | 'Accepted' | 'Reconciled';
+  decryptionVerified?: boolean;
+  decryptionError?: string;
   acknowledgedAt?: string;
   acknowledgedBy?: string;
   acceptedAt?: string;

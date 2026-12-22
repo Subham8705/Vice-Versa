@@ -1,6 +1,13 @@
 import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
+import basicSsl from '@vitejs/plugin-basic-ssl';
 import { VitePWA } from 'vite-plugin-pwa';
+import {
+  F2RAuthBackend,
+  parseCookies,
+  SESSION_COOKIE_NAME,
+  type AccountStatus,
+} from './server/authServer.js';
 import { noiseSuppressionAudioWorkletVitePlugin } from '@workadventure/noise-suppression/vite';
 
 const CLOUDFLARE_MAX_ASSET_BYTES = 24 * 1024 * 1024; // Strictly under Cloudflare Pages 25 MiB limit
@@ -31,22 +38,64 @@ function excludeOversizedOrtWasm(): Plugin {
 }
 
 function f2rHandoverApiMiddleware(): Plugin {
-  const envelopes = new Map<
-    string,
-    {
-      handoverId: string;
-      patientId: string;
-      encounterId: string;
-      encryptedEnvelope: string;
-      payloadSha256: string;
-      submittedAt: string;
-      hlcTimestamp: string;
-      receivedAt: string;
-      acknowledgedAt?: string;
-      acknowledgedBy?: string;
+  const backend = new F2RAuthBackend();
+  if (process.env.NODE_ENV !== 'production' && !process.env.F2R_ADMIN_KEY) {
+    console.info(`[F2R Auth] Admin provisioning key (dev): ${backend.getAdminKey()}`);
+  }
+
+  const readJsonBody = (req: {
+    on: (event: string, cb: (chunk: Buffer) => void) => void;
+  }): Promise<Record<string, unknown>> =>
+    new Promise((resolve, reject) => {
+      let raw = '';
+      req.on('data', (chunk) => {
+        raw += chunk.toString('utf8');
+      });
+      req.on('end', () => {
+        try {
+          resolve(JSON.parse(raw || '{}') as Record<string, unknown>);
+        } catch (err) {
+          reject(err);
+        }
+      });
+    });
+
+  const sendJson = (
+    res: {
+      statusCode: number;
+      setHeader: (k: string, v: string | string[]) => void;
+      end: (body?: string) => void;
+    },
+    statusCode: number,
+    payload: unknown
+  ) => {
+    res.statusCode = statusCode;
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify(payload));
+  };
+
+  const buildCookieHeader = (
+    reqHeaders: Record<string, string | string[] | undefined>,
+    token: string,
+    maxAgeSec?: number
+  ): string => {
+    const isHttps =
+      reqHeaders['x-forwarded-proto'] === 'https' ||
+      String(reqHeaders.origin || '').startsWith('https://');
+    const parts = [
+      `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+      'HttpOnly',
+      'SameSite=Lax',
+      'Path=/',
+    ];
+    if (typeof maxAgeSec === 'number') {
+      parts.push(`Max-Age=${maxAgeSec}`);
     }
-  >();
-  const auditLog: Array<{ at: string; action: string; encounterId: string; actor: string }> = [];
+    if (isHttps) {
+      parts.push('Secure');
+    }
+    return parts.join('; ');
+  };
 
   const attachRoutes = (middlewares: {
     use: (
@@ -56,141 +105,489 @@ function f2rHandoverApiMiddleware(): Plugin {
           method?: string;
           url?: string;
           headers: Record<string, string | string[] | undefined>;
+          socket?: { remoteAddress?: string };
           on: (event: string, cb: (chunk: Buffer) => void) => void;
         },
         res: {
           statusCode: number;
-          setHeader: (k: string, v: string) => void;
+          setHeader: (k: string, v: string | string[]) => void;
           end: (body?: string) => void;
         }
       ) => void
     ) => void;
   }) => {
-    middlewares.use('/api/handover', (req, res) => {
-      const auth = String(req.headers.authorization || '');
-      if (!auth.startsWith('Bearer f2r-')) {
-        res.statusCode = 401;
-        res.setHeader('Content-Type', 'application/json');
-        res.end(JSON.stringify({ error: 'Unauthorized: valid F2R Bearer token required.' }));
+    // 1. Auth Routes (/api/auth/*)
+    middlewares.use('/api/auth', async (req, res) => {
+      const reqPath = (req.url || '/').split('?')[0];
+      const cookies = parseCookies(req.headers.cookie);
+      const sessionToken = cookies[SESSION_COOKIE_NAME];
+
+      if (req.method === 'GET' && reqPath === '/me') {
+        const auth = backend.authenticateSession(sessionToken);
+        if (!auth.ok) {
+          sendJson(res, auth.statusCode, { error: auth.error });
+          return;
+        }
+        sendJson(res, 200, {
+          user: auth.user,
+          agencyKeyBase64Url: backend.getOrCreateOrganisationKeyBase64Url(auth.user.organisationId),
+          session: {
+            sessionId: auth.session.sessionId,
+            expiresAt: auth.session.expiresAt,
+            idleExpiresAt: auth.session.idleExpiresAt,
+          },
+        });
         return;
       }
 
+      if (req.method === 'GET' && reqPath === '/agency-key') {
+        const resKey = backend.getAgencyKeyForSession(sessionToken);
+        if (!resKey.ok) {
+          sendJson(res, resKey.statusCode, { error: resKey.error });
+          return;
+        }
+        sendJson(res, 200, {
+          organisationId: resKey.organisationId,
+          agencyKeyBase64Url: resKey.agencyKeyBase64Url,
+        });
+        return;
+      }
+
+      if (req.method === 'POST' && reqPath === '/register') {
+        try {
+          const body = await readJsonBody(req);
+          const user = backend.registerAccount({
+            fullName: String(body.fullName || ''),
+            email: String(body.email || ''),
+            password: String(body.password || ''),
+            role: body.role === 'ED' ? 'ED' : 'PARAMEDIC',
+            organisationId: String(body.organisationId || 'ORG-METRO-ED'),
+            staffId: String(body.staffId || ''),
+          });
+          sendJson(res, 201, { user });
+        } catch (err) {
+          sendJson(res, 400, {
+            error: err instanceof Error ? err.message : 'Unable to register account.',
+          });
+        }
+        return;
+      }
+
+      if (req.method === 'POST' && reqPath === '/login') {
+        try {
+          const body = await readJsonBody(req);
+          const result = backend.login({
+            email: String(body.email || ''),
+            password: String(body.password || ''),
+            ip: req.socket?.remoteAddress || 'local',
+            deviceLabel: String(body.deviceLabel || req.headers['user-agent'] || 'Browser').slice(0, 80),
+          });
+          if (!result.ok) {
+            sendJson(res, result.statusCode, { error: result.error });
+            return;
+          }
+          res.setHeader(
+            'Set-Cookie',
+            buildCookieHeader(req.headers, result.sessionToken, 12 * 60 * 60)
+          );
+          sendJson(res, 200, {
+            user: result.user,
+            agencyKeyBase64Url: backend.getOrCreateOrganisationKeyBase64Url(result.user.organisationId),
+            session: {
+              sessionId: result.session.sessionId,
+              expiresAt: result.session.expiresAt,
+              idleExpiresAt: result.session.idleExpiresAt,
+            },
+          });
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON request.' });
+        }
+        return;
+      }
+
+      if (req.method === 'POST' && reqPath === '/logout') {
+        backend.logout(sessionToken);
+        res.setHeader('Set-Cookie', buildCookieHeader(req.headers, '', 0));
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      if (req.method === 'POST' && reqPath === '/refresh') {
+        const auth = backend.authenticateSession(sessionToken);
+        if (!auth.ok) {
+          sendJson(res, auth.statusCode, { error: auth.error });
+          return;
+        }
+        sendJson(res, 200, {
+          user: auth.user,
+          agencyKeyBase64Url: backend.getOrCreateOrganisationKeyBase64Url(auth.user.organisationId),
+          session: {
+            sessionId: auth.session.sessionId,
+            expiresAt: auth.session.expiresAt,
+            idleExpiresAt: auth.session.idleExpiresAt,
+          },
+        });
+        return;
+      }
+
+      if (req.method === 'POST' && reqPath === '/forgot-password') {
+        try {
+          const body = await readJsonBody(req);
+          const resp = backend.requestPasswordReset(String(body.email || ''));
+          sendJson(res, 200, {
+            ok: true,
+            message: 'If an active account matches that email, a reset token has been issued.',
+            ...(resp.resetToken ? { devResetToken: resp.resetToken } : {}),
+          });
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON request.' });
+        }
+        return;
+      }
+
+      if (req.method === 'POST' && reqPath === '/reset-password') {
+        try {
+          const body = await readJsonBody(req);
+          const resp = backend.completePasswordReset({
+            token: String(body.token || ''),
+            newPassword: String(body.newPassword || ''),
+          });
+          if (!resp.ok) {
+            sendJson(res, resp.statusCode, { error: resp.error });
+            return;
+          }
+          sendJson(res, 200, { ok: true, message: 'Password updated. Please sign in.' });
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON request.' });
+        }
+        return;
+      }
+
+      sendJson(res, 404, { error: 'Auth endpoint not found.' });
+    });
+
+    // 2. Administrator Provisioning Routes (/api/admin/*)
+    middlewares.use('/api/admin', async (req, res) => {
+      if (!backend.verifyAdminKey(req.headers['x-f2r-admin-key'])) {
+        sendJson(res, 403, { error: 'Forbidden: valid administrator key required.' });
+        return;
+      }
       const reqPath = (req.url || '/').split('?')[0];
 
-      if (req.method === 'GET' && reqPath === '/pending') {
-        res.statusCode = 200;
-        res.setHeader('Content-Type', 'application/json');
-        res.end(
-          JSON.stringify({
-            items: Array.from(envelopes.values()),
-            auditCount: auditLog.length,
-          })
-        );
+      if (req.method === 'POST' && reqPath === '/verify') {
+        sendJson(res, 200, { ok: true });
         return;
       }
 
-      const ackMatch = /^\/([^/]+)\/ack$/.exec(reqPath);
-      if (ackMatch && req.method === 'GET') {
+      if (req.method === 'GET' && reqPath === '/devices') {
+        sendJson(res, 200, { devices: backend.listEnrolledDevices() });
+        return;
+      }
+
+      if (req.method === 'POST' && reqPath === '/devices/enroll') {
+        try {
+          const body = await readJsonBody(req);
+          const deviceId = String(body.deviceId || '').trim();
+          const fp = String(body.fingerprint || '').trim();
+          if (!deviceId || !fp) {
+            sendJson(res, 400, { error: 'deviceId and non-secret fingerprint are required.' });
+            return;
+          }
+          const device = backend.enrollDeviceByAdmin({
+            deviceId,
+            role: body.role === 'ED' ? 'ED' : 'PARAMEDIC',
+            organisationId: String(body.organisationId || 'ORG-METRO-ED'),
+            label: body.label ? String(body.label) : undefined,
+            fingerprint: fp,
+            keyVersion: typeof body.keyVersion === 'number' ? body.keyVersion : 1,
+          });
+          sendJson(res, 201, { ok: true, device });
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON request.' });
+        }
+        return;
+      }
+
+      const revokeMatch = /^\/devices\/([^/]+)\/revoke$/.exec(reqPath);
+      if (revokeMatch && req.method === 'POST') {
+        const devId = decodeURIComponent(revokeMatch[1]);
+        const updated = backend.revokeDeviceByAdmin(devId);
+        if (!updated) {
+          sendJson(res, 404, { error: 'Device not found.' });
+          return;
+        }
+        sendJson(res, 200, { ok: true, device: updated });
+        return;
+      }
+
+      if (req.method === 'POST' && reqPath === '/key-fingerprint') {
+        try {
+          const body = await readJsonBody(req);
+          const fp = String(body.fingerprint || '').trim();
+          if (!fp) {
+            sendJson(res, 400, { error: 'Non-secret key fingerprint is required.' });
+            return;
+          }
+          const entry = backend.setAgencyKeyFingerprint({
+            organisationId: String(body.organisationId || 'ORG-METRO-ED'),
+            fingerprint: fp,
+            keyVersion: typeof body.keyVersion === 'number' ? body.keyVersion : 1,
+          });
+          sendJson(res, 200, { ok: true, ...entry });
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON request.' });
+        }
+        return;
+      }
+
+      if (req.method === 'POST' && reqPath === '/users') {
+        try {
+          const body = await readJsonBody(req);
+          const user = backend.createUserByAdmin({
+            fullName: String(body.fullName || ''),
+            email: String(body.email || ''),
+            password: String(body.password || ''),
+            role: body.role === 'ED' ? 'ED' : 'PARAMEDIC',
+            organisationId: String(body.organisationId || 'ORG-METRO-ED'),
+            staffId: String(body.staffId || ''),
+            status: (body.status as AccountStatus) || 'Active',
+          });
+          sendJson(res, 201, { user });
+        } catch (err) {
+          sendJson(res, 400, {
+            error: err instanceof Error ? err.message : 'Unable to create user.',
+          });
+        }
+        return;
+      }
+
+      const statusMatch = /^\/users\/([^/]+)\/status$/.exec(reqPath);
+      if (req.method === 'PATCH' && statusMatch) {
+        try {
+          const body = await readJsonBody(req);
+          const user = backend.updateUserStatusByAdmin(
+            decodeURIComponent(statusMatch[1]),
+            body.status as AccountStatus
+          );
+          sendJson(res, 200, { user });
+        } catch (err) {
+          sendJson(res, 400, {
+            error: err instanceof Error ? err.message : 'Unable to update status.',
+          });
+        }
+        return;
+      }
+
+      const resetMatch = /^\/users\/([^/]+)\/reset-token$/.exec(reqPath);
+      if (req.method === 'POST' && resetMatch) {
+        try {
+          const resetToken = backend.issuePasswordResetByAdmin(decodeURIComponent(resetMatch[1]));
+          sendJson(res, 200, { resetToken });
+        } catch (err) {
+          sendJson(res, 404, {
+            error: err instanceof Error ? err.message : 'User not found.',
+          });
+        }
+        return;
+      }
+
+      if (req.method === 'GET' && reqPath === '/audit') {
+        sendJson(res, 200, { items: backend.getAuditLogs() });
+        return;
+      }
+
+      sendJson(res, 404, { error: 'Admin endpoint not found.' });
+    });
+
+    // 3. Role-Protected Handover Routes (/api/handover/*)
+    middlewares.use('/api/handover', async (req, res) => {
+      const cookies = parseCookies(req.headers.cookie);
+      const sessionToken = cookies[SESSION_COOKIE_NAME];
+      const reqPath = (req.url || '/').split('?')[0];
+
+      if (req.method === 'GET' && reqPath === '/device-status') {
+        const auth = backend.authenticateSession(sessionToken);
+        if (!auth.ok) {
+          sendJson(res, auth.statusCode, { error: auth.error });
+          return;
+        }
+        const rawUrl = new URL(req.url || '/', 'http://localhost');
+        const deviceId = rawUrl.searchParams.get('deviceId') || '';
+        sendJson(res, 200, backend.getDeviceEnrollmentStatus(deviceId));
+        return;
+      }
+
+      if (req.method === 'GET' && reqPath === '/key-status') {
+        const result = backend.getAgencyKeyStatus(sessionToken);
+        if (!result.ok) {
+          sendJson(res, result.statusCode, { error: result.error });
+          return;
+        }
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (req.method === 'GET' && reqPath === '/pending') {
+        const result = backend.getPendingHandoversForED(sessionToken);
+        if (!result.ok) {
+          sendJson(res, result.statusCode, { error: result.error });
+          return;
+        }
+        sendJson(res, 200, { items: result.items });
+        return;
+      }
+
+      const statusMatch = /^\/([^/]+)\/status$/.exec(reqPath);
+      if (statusMatch && req.method === 'GET') {
+        const encId = decodeURIComponent(statusMatch[1]);
+        const result = backend.getEncounterTransferStatusForParamedic({
+          sessionToken,
+          encounterId: encId,
+        });
+        if (!result.ok) {
+          sendJson(res, result.statusCode, { error: result.error });
+          return;
+        }
+        sendJson(res, 200, result);
+        return;
+      }
+
+      const ackMatch = /^\/([^/]+)\/(ack|reconcile)$/.exec(reqPath);
+      if (ackMatch && req.method === 'POST') {
         const encId = decodeURIComponent(ackMatch[1]);
-        const item = envelopes.get(encId);
-        res.statusCode = item ? 200 : 404;
-        res.setHeader('Content-Type', 'application/json');
-        res.end(
-          JSON.stringify(
-            item
-              ? {
-                encounterId: encId,
-                acknowledged: Boolean(item.acknowledgedAt),
-                acknowledgedAt: item.acknowledgedAt,
-                acknowledgedBy: item.acknowledgedBy,
-              }
-              : { error: 'Encounter not found' }
-          )
-        );
+        const action = ackMatch[2] as 'ack' | 'reconcile';
+        const result = backend.acknowledgeOrReconcileByED({
+          sessionToken,
+          encounterId: encId,
+          action,
+        });
+        if (!result.ok) {
+          sendJson(res, result.statusCode, { error: result.error });
+          return;
+        }
+        sendJson(res, 200, { ok: true, envelope: result.envelope });
         return;
       }
 
       if (req.method === 'POST') {
-        let rawBody = '';
-        req.on('data', (chunk) => {
-          rawBody += chunk.toString('utf8');
-        });
-        req.on('end', () => {
-          try {
-            const parsed = JSON.parse(rawBody || '{}') as Record<string, unknown>;
-            if (ackMatch) {
-              const encId = decodeURIComponent(ackMatch[1]);
-              const existing = envelopes.get(encId);
-              if (!existing) {
-                res.statusCode = 404;
-                res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ error: 'Encounter not found' }));
-                return;
-              }
-              const ackAt = new Date().toISOString();
-              const ackBy = String(parsed.acknowledgedBy || 'ED Physician');
-              existing.acknowledgedAt = ackAt;
-              existing.acknowledgedBy = ackBy;
-              auditLog.push({ at: ackAt, action: 'ED_ACK', encounterId: encId, actor: ackBy });
-              res.statusCode = 200;
-              res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ ok: true, encounterId: encId, acknowledgedAt: ackAt }));
-              return;
-            }
-
-            if (
-              !parsed.handoverId ||
-              !parsed.encounterId ||
-              !parsed.encryptedEnvelope ||
-              !parsed.payloadSha256
-            ) {
-              res.statusCode = 400;
-              res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ error: 'Missing required encrypted handover fields.' }));
-              return;
-            }
-
-            const nowIso = new Date().toISOString();
-            const encId = String(parsed.encounterId);
-            envelopes.set(encId, {
-              handoverId: String(parsed.handoverId),
-              patientId: String(parsed.patientId || ''),
-              encounterId: encId,
-              encryptedEnvelope: String(parsed.encryptedEnvelope),
-              payloadSha256: String(parsed.payloadSha256),
-              submittedAt: String(parsed.submittedAt || nowIso),
-              hlcTimestamp: String(parsed.hlcTimestamp || ''),
-              receivedAt: nowIso,
-            });
-            auditLog.push({
-              at: nowIso,
-              action: 'ENVELOPE_STORED',
-              encounterId: encId,
-              actor: String(parsed.paramedicId || 'PARAMEDIC'),
-            });
-
-            res.statusCode = 202;
-            res.setHeader('Content-Type', 'application/json');
-            res.end(
-              JSON.stringify({
-                ok: true,
-                handoverId: parsed.handoverId,
-                encounterId: encId,
-                receivedAt: nowIso,
-              })
-            );
-          } catch {
-            res.statusCode = 400;
-            res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ error: 'Invalid JSON payload' }));
+        try {
+          const parsed = await readJsonBody(req);
+          if (
+            !parsed.handoverId ||
+            !parsed.encounterId ||
+            !parsed.encryptedEnvelope ||
+            !parsed.payloadSha256
+          ) {
+            sendJson(res, 400, { error: 'Missing required encrypted handover fields.' });
+            return;
           }
-        });
+          const result = backend.submitHandoverEnvelope({
+            sessionToken,
+            handoverId: String(parsed.handoverId),
+            patientId: String(parsed.patientId || ''),
+            encounterId: String(parsed.encounterId),
+            encryptedEnvelope: String(parsed.encryptedEnvelope),
+            payloadSha256: String(parsed.payloadSha256),
+            submittedAt: parsed.submittedAt ? String(parsed.submittedAt) : undefined,
+            hlcTimestamp: parsed.hlcTimestamp ? String(parsed.hlcTimestamp) : undefined,
+          });
+          if (!result.ok) {
+            sendJson(res, result.statusCode, { error: result.error });
+            return;
+          }
+          sendJson(res, 202, {
+            ok: true,
+            handoverId: result.envelope.handoverId,
+            encounterId: result.envelope.encounterId,
+            receivedAt: result.envelope.receivedAt,
+          });
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON payload' });
+        }
         return;
       }
 
-      res.statusCode = 405;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ error: 'Method not allowed' }));
+      sendJson(res, 405, { error: 'Method not allowed' });
+    });
+
+    // 4. Role-Protected Cross-Device Simulated Radio Relay (/api/radio/*)
+    middlewares.use('/api/radio', async (req, res) => {
+      const cookies = parseCookies(req.headers.cookie);
+      const sessionToken = cookies[SESSION_COOKIE_NAME];
+      const reqPath = (req.url || '/').split('?')[0];
+
+      if (req.method === 'GET' && reqPath === '/device-status') {
+        const auth = backend.authenticateSession(sessionToken);
+        if (!auth.ok) {
+          sendJson(res, auth.statusCode, { error: auth.error });
+          return;
+        }
+        const rawUrl = new URL(req.url || '/', 'http://localhost');
+        const deviceId = rawUrl.searchParams.get('deviceId') || '';
+        sendJson(res, 200, backend.getDeviceEnrollmentStatus(deviceId));
+        return;
+      }
+
+      if (req.method === 'GET' && reqPath === '/key-status') {
+        const result = backend.getAgencyKeyStatus(sessionToken);
+        if (!result.ok) {
+          sendJson(res, result.statusCode, { error: result.error });
+          return;
+        }
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (req.method === 'GET' && reqPath === '/pending') {
+        const result = backend.getPendingRadioAlertsForED(sessionToken);
+        if (!result.ok) {
+          sendJson(res, result.statusCode, { error: result.error });
+          return;
+        }
+        sendJson(res, 200, { items: result.items });
+        return;
+      }
+
+      const ackMatch = /^\/([^/]+)\/ack$/.exec(reqPath);
+      if (ackMatch && req.method === 'POST') {
+        const encId = decodeURIComponent(ackMatch[1]);
+        const result = backend.acknowledgeRadioAlertByED({
+          sessionToken,
+          encounterId: encId,
+        });
+        if (!result.ok) {
+          sendJson(res, result.statusCode, { error: result.error });
+          return;
+        }
+        sendJson(res, 200, { ok: true, alertRecord: result.alertRecord });
+        return;
+      }
+
+      if (req.method === 'POST' && reqPath === '/alert') {
+        try {
+          const parsed = await readJsonBody(req);
+          const result = backend.submitRadioAlert({
+            sessionToken,
+            alert: (parsed.alert as Record<string, unknown>) || {},
+            payloadBytes: Number(parsed.payloadBytes || 0),
+          });
+          if (!result.ok) {
+            sendJson(res, result.statusCode, { error: result.error });
+            return;
+          }
+          sendJson(res, 202, {
+            ok: true,
+            messageId: result.alertRecord.messageId,
+            encounterId: result.alertRecord.encounterId,
+            duplicate: Boolean(result.duplicate),
+          });
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON payload' });
+        }
+        return;
+      }
+
+      sendJson(res, 405, { error: 'Method not allowed' });
     });
   };
 
@@ -206,8 +603,9 @@ function f2rHandoverApiMiddleware(): Plugin {
 }
 
 // https://vite.dev/config/
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
   plugins: [
+    ...(mode === 'https' || process.env.F2R_HTTPS === '1' ? [basicSsl()] : []),
     react(),
     noiseSuppressionAudioWorkletVitePlugin(),
     f2rHandoverApiMiddleware(),
@@ -304,4 +702,4 @@ export default defineConfig({
     format: 'es',
     plugins: () => [excludeOversizedOrtWasm()],
   },
-});
+}));

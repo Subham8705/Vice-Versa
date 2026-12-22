@@ -14,7 +14,15 @@ import type {
 import { RunSheetTab } from './components/RunSheetTab';
 import { HospitalDashboard } from './components/HospitalDashboard';
 import { ScannedHandoverPage } from './components/ScannedHandoverPage';
+import { SignInPage } from './components/SignInPage';
 import { ThreeChannelTransferPanel } from './components/ThreeChannelTransferPanel';
+import {
+  fetchCurrentSession,
+  refreshActiveSession,
+  resolveAuthorizedRoute,
+  signOutSession,
+  type AuthenticatedUser,
+} from './lib/authClient';
 import { restoreInternetAndSync } from './lib/handoverManager';
 import type {
   ConfirmedRecord,
@@ -61,6 +69,11 @@ function parseScannedRouteFromLocation(): string {
 }
 
 export function App() {
+  const [authChecking, setAuthChecking] = useState(true);
+  const [authUser, setAuthUser] = useState<AuthenticatedUser | null>(null);
+  const [needsReverification, setNeedsReverification] = useState(false);
+  const [permissionBanner, setPermissionBanner] = useState<string | null>(null);
+
   const [scannedQrRoute, setScannedQrRoute] = useState<string>(() =>
     parseScannedRouteFromLocation()
   );
@@ -159,9 +172,89 @@ export function App() {
     return () => unsub();
   }, [loadRecords]);
 
-  // Listen to browser online event to automatically upload queued Internet handovers
+  // Check authenticated session on mount & enforce role-based route protection
+  useEffect(() => {
+    let active = true;
+    fetchCurrentSession()
+      .then((snap) => {
+        if (!active) return;
+        setAuthUser(snap.user);
+        setNeedsReverification(snap.needsReverification);
+        if (snap.user) {
+          const check = resolveAuthorizedRoute(
+            snap.user.role,
+            typeof window !== 'undefined' ? window.location.hash : ''
+          );
+          setViewMode(check.authorizedView);
+          if (check.permissionDeniedMessage) {
+            setPermissionBanner(check.permissionDeniedMessage);
+          }
+          if (typeof window !== 'undefined' && !window.location.hash.startsWith('#/handover')) {
+            window.location.hash = check.redirectHash;
+          }
+        }
+      })
+      .finally(() => {
+        if (active) setAuthChecking(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Enforce role-based route protection on hashchange
+  useEffect(() => {
+    if (!authUser) return;
+    const onHashGuard = () => {
+      if (window.location.hash.startsWith('#/handover/') || window.location.hash.startsWith('#/emergency-record/')) {
+        if (authUser.role !== 'ED') {
+          setPermissionBanner('Access denied: QR clinical record review requires an ED account.');
+          window.location.hash = '#/paramedic';
+          setViewMode('paramedic');
+        }
+        return;
+      }
+      const check = resolveAuthorizedRoute(authUser.role, window.location.hash);
+      setViewMode(check.authorizedView);
+      if (check.permissionDeniedMessage) {
+        setPermissionBanner(check.permissionDeniedMessage);
+        window.location.hash = check.redirectHash;
+      }
+    };
+    window.addEventListener('hashchange', onHashGuard);
+    return () => window.removeEventListener('hashchange', onHashGuard);
+  }, [authUser]);
+
+  // Sliding session renewal & re-verification when coming back online
+  useEffect(() => {
+    if (!authUser) return;
+    const interval = setInterval(() => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      void refreshActiveSession().then((snap) => {
+        if (!snap.user) {
+          setAuthUser(null);
+          setNeedsReverification(false);
+        } else {
+          setAuthUser(snap.user);
+          setNeedsReverification(snap.needsReverification);
+        }
+      });
+    }, 5 * 60 * 1000);
+    return () => clearInterval(interval);
+  }, [authUser]);
+
+  // Listen to browser online event to automatically upload queued Internet handovers and re-verify session
   useEffect(() => {
     const handleOnline = () => {
+      void refreshActiveSession().then((snap) => {
+        if (!snap.user) {
+          setAuthUser(null);
+          setNeedsReverification(false);
+        } else {
+          setAuthUser(snap.user);
+          setNeedsReverification(snap.needsReverification);
+        }
+      });
       void restoreInternetAndSync({ force: true }).then((count) => {
         if (count > 0) {
           setSidebarToast(`Internet restored — synced ${count} queued handover(s)`);
@@ -187,9 +280,9 @@ export function App() {
     };
   }, []);
 
-  // Manage dark mode class on document.body for Hospital ED View
+  // Manage dark mode class on document.body for Hospital ED View (authenticated ED only)
   useEffect(() => {
-    if (viewMode === 'hospital') {
+    if (authUser?.role === 'ED') {
       document.body.classList.add('ed-dark-mode');
       setHasUnreadAlert(false);
     } else {
@@ -199,7 +292,7 @@ export function App() {
     return () => {
       document.body.classList.remove('ed-dark-mode');
     };
-  }, [viewMode]);
+  }, [authUser?.role]);
 
   // When a dictation batch (1 or more interventions) is confirmed in Paramedic View:
   const handleBatchSealed = async (batch: SealedDictationBatch) => {
@@ -323,10 +416,68 @@ export function App() {
     }
   };
 
+  const handleLogout = async () => {
+    await signOutSession();
+    setAuthUser(null);
+    setNeedsReverification(false);
+    setPermissionBanner(null);
+    if (typeof window !== 'undefined') {
+      window.location.hash = '';
+    }
+  };
+
   const activePatient = patients.find((p) => p.id === activePatientId) || patients[0] || null;
-  const isHospital = viewMode === 'hospital';
+  const isHospital = authUser?.role === 'ED';
+
+  if (authChecking) {
+    return (
+      <div className="min-h-screen bg-slate-100 flex flex-col items-center justify-center text-slate-600">
+        <div className="w-8 h-8 border-2 border-teal-600 border-t-transparent rounded-full animate-spin mb-3" />
+        <p className="text-xs font-semibold">Verifying session...</p>
+      </div>
+    );
+  }
+
+  if (!authUser) {
+    return (
+      <SignInPage
+        onSignedIn={(user, _session, notice) => {
+          setAuthUser(user);
+          setNeedsReverification(false);
+          const targetView: ViewMode = user.role === 'ED' ? 'hospital' : 'paramedic';
+          setViewMode(targetView);
+          if (typeof window !== 'undefined') {
+            window.location.hash = user.role === 'ED' ? '#/ed' : '#/paramedic';
+          }
+          if (notice) {
+            setPermissionBanner(notice);
+          }
+        }}
+      />
+    );
+  }
 
   if (scannedQrRoute) {
+    if (authUser.role !== 'ED') {
+      return (
+        <div className="min-h-screen bg-slate-100 flex items-center justify-center p-4">
+          <div className="max-w-md w-full bg-white border border-rose-200 rounded-2xl p-6 space-y-3 text-center">
+            <AlertTriangle className="w-8 h-8 text-rose-600 mx-auto" />
+            <h2 className="text-base font-bold text-slate-900">Access Denied</h2>
+            <p className="text-xs text-slate-600">
+              Scanning and opening ED handover links requires an Emergency Department account.
+            </p>
+            <button
+              type="button"
+              onClick={() => handleSelectViewMode('paramedic')}
+              className="px-4 py-2 rounded-lg bg-teal-600 text-white text-xs font-bold"
+            >
+              Return to Paramedic Workspace
+            </button>
+          </div>
+        </div>
+      );
+    }
     return (
       <ScannedHandoverPage
         scanInput={scannedQrRoute}
@@ -343,14 +494,32 @@ export function App() {
           : 'clinical-canvas text-slate-900 selection:bg-teal-100 selection:text-teal-950'
       }`}
     >
-      {/* Top Header with Sidebar Toggle, Brand and View Switcher */}
+      {/* Top Header with Authenticated User, Role Badge & Logout */}
       <Header
-        viewMode={viewMode}
-        onSelectViewMode={handleSelectViewMode}
-        hasIncomingAlert={hasUnreadAlert}
+        viewMode={isHospital ? 'hospital' : 'paramedic'}
+        authenticatedUser={authUser}
+        needsReverification={needsReverification}
+        onLogout={() => void handleLogout()}
         isSidebarOpen={isSidebarOpen}
-        onToggleSidebar={() => setIsSidebarOpen((prev) => !prev)}
+        onToggleSidebar={isHospital ? undefined : () => setIsSidebarOpen((prev) => !prev)}
       />
+
+      {permissionBanner && (
+        <div
+          id="route-permission-banner"
+          role="alert"
+          className="bg-rose-600 text-white text-xs font-semibold px-4 py-2 flex items-center justify-between gap-2 print:hidden"
+        >
+          <span>{permissionBanner}</span>
+          <button
+            type="button"
+            onClick={() => setPermissionBanner(null)}
+            className="underline text-[11px]"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {sidebarToast && (
         <div className="fixed bottom-20 md:bottom-6 right-4 sm:right-6 z-50 bg-slate-900 text-white text-xs font-semibold px-4 py-2.5 rounded-xl shadow-xl border border-slate-700 animate-fade-in">
@@ -363,9 +532,9 @@ export function App() {
         /* HOSPITAL ED CLINICAL MONITOR VIEW */
         <main className="flex-1 w-full">
           <HospitalDashboard
-            onSwitchToParamedic={() => handleSelectViewMode('paramedic')}
             incomingAlert={incomingAlert}
             onAcknowledgeAlert={handleAcknowledgeAlert}
+            authenticatedUser={authUser}
           />
         </main>
       ) : (
