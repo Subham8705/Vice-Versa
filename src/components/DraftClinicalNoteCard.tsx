@@ -1,4 +1,5 @@
-import React from 'react';
+import { sendTier1Packet } from "../codebook/bridge.ts";
+import React from "react";
 import {
   CheckCircle2,
   Clock,
@@ -9,17 +10,22 @@ import {
   Stethoscope,
   X,
   AlertTriangle,
-} from 'lucide-react';
-import type { ExtractedNERResult, MedRoute, MedReason, MedUnit } from '../lib/types';
-import { formatTimeHHMM } from '../lib/fhir';
+} from "lucide-react";
+import type {
+  ExtractedNERResult,
+  MedRoute,
+  MedReason,
+  MedUnit,
+} from "../lib/types";
+import { formatTimeHHMM } from "../lib/fhir";
 
-const COMPACT_UNITS: MedUnit[] = ['mg', 'mcg', 'ml', 'g', 'L/min', 'J'];
+const COMPACT_UNITS: MedUnit[] = ["mg", "mcg", "ml", "g", "L/min", "J"];
 const QUICK_ROUTE_CHIPS: { value: MedRoute; label: string }[] = [
-  { value: 'IV', label: 'IV' },
-  { value: 'IM', label: 'IM' },
-  { value: 'oral', label: 'Oral' },
-  { value: 'intranasal', label: 'Intranasal' },
-  { value: 'inhaled', label: 'Inhaled' },
+  { value: "IV", label: "IV" },
+  { value: "IM", label: "IM" },
+  { value: "oral", label: "Oral" },
+  { value: "intranasal", label: "Intranasal" },
+  { value: "inhaled", label: "Inhaled" },
 ];
 
 function formatHumanDate(iso: string): string {
@@ -30,21 +36,23 @@ function formatHumanDate(iso: string): string {
       d.getFullYear() === today.getFullYear() &&
       d.getMonth() === today.getMonth() &&
       d.getDate() === today.getDate();
-    return isToday ? 'Today' : d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+    return isToday
+      ? "Today"
+      : d.toLocaleDateString([], { month: "short", day: "numeric" });
   } catch {
-    return 'Today';
+    return "Today";
   }
 }
 
 function toTimeInputValue(iso: string): string {
   try {
     const d = new Date(iso);
-    if (isNaN(d.getTime())) return '12:00';
-    const hh = String(d.getHours()).padStart(2, '0');
-    const mm = String(d.getMinutes()).padStart(2, '0');
+    if (isNaN(d.getTime())) return "12:00";
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
     return `${hh}:${mm}`;
   } catch {
-    return '12:00';
+    return "12:00";
   }
 }
 
@@ -100,10 +108,15 @@ export const DraftClinicalNoteCard: React.FC<DraftClinicalNoteCardProps> = ({
   onConfirmEntry,
 }) => {
   const missingTreatment = !selectedTreatment.trim();
-  const isMedicationMissingDose = !extracted.isProcedure && !missingTreatment && !selectedDose.trim();
-  const hasCriticalSafetyWarning = safetyWarnings.some((w) => w.includes('CRITICAL HIGH-RISK'));
-  const hasUnacknowledgedWarning = safetyWarnings.length > 0 && !safetyAcknowledged;
-  const canConfirm = !missingTreatment && !hasUnacknowledgedWarning && !isSealing;
+  const isMedicationMissingDose =
+    !extracted.isProcedure && !missingTreatment && !selectedDose.trim();
+  const hasCriticalSafetyWarning = safetyWarnings.some((w) =>
+    w.includes("CRITICAL HIGH-RISK"),
+  );
+  const hasUnacknowledgedWarning =
+    safetyWarnings.length > 0 && !safetyAcknowledged;
+  const canConfirm =
+    !missingTreatment && !hasUnacknowledgedWarning && !isSealing;
   const normalizedBrandDisplay =
     !missingTreatment &&
     brandSpoken &&
@@ -111,8 +124,41 @@ export const DraftClinicalNoteCard: React.FC<DraftClinicalNoteCardProps> = ({
       ? `${selectedTreatment.trim()} (${brandSpoken})`
       : null;
 
+  const handleConfirmAndSend = async () => {
+    // 1. Encrypt & send Tier 1 packet via bridge.ts
+    try {
+      const parsedDose = selectedDose.trim() ? parseFloat(selectedDose) : null;
+      const givenAtSec = administeredTime
+        ? Math.floor(new Date(administeredTime).getTime() / 1000)
+        : null;
+
+      const sent = await sendTier1Packet({
+        unitId: "MEDIC-04 · ALS",
+        patientId: "P01",
+        priority: hasCriticalSafetyWarning ? "CRITICAL" : "URGENT",
+        medName: selectedTreatment.trim(),
+        doseVal: parsedDose && !isNaN(parsedDose) ? parsedDose : null,
+        unit: selectedUnit ?? "",
+        route: selectedRoute && selectedRoute !== "N/A" ? selectedRoute : "",
+        indication: selectedReason ?? "",
+        givenAtSec: givenAtSec && !isNaN(givenAtSec) ? givenAtSec : null,
+      });
+
+      console.log(
+        "Encrypted Tier 1 Packet:",
+        sent.base64,
+        `(${sent.bytes} bytes)`,
+      );
+    } catch (err) {
+      console.error("Tier 1 encryption failed:", err);
+    }
+
+    // 2. Keep the original UI logging flow running
+    onConfirmEntry();
+  };
+
   const handleTimeInputChange = (timeStr: string) => {
-    const parts = timeStr.split(':');
+    const parts = timeStr.split(":");
     if (parts.length !== 2) return;
     const hours = parseInt(parts[0], 10);
     const minutes = parseInt(parts[1], 10);
@@ -132,8 +178,8 @@ export const DraftClinicalNoteCard: React.FC<DraftClinicalNoteCardProps> = ({
       <div
         className={`h-1 w-full ${
           missingTreatment
-            ? 'bg-gradient-to-r from-amber-500 to-orange-400'
-            : 'bg-gradient-to-r from-teal-500 to-emerald-500'
+            ? "bg-gradient-to-r from-amber-500 to-orange-400"
+            : "bg-gradient-to-r from-teal-500 to-emerald-500"
         }`}
       />
 
@@ -147,15 +193,16 @@ export const DraftClinicalNoteCard: React.FC<DraftClinicalNoteCardProps> = ({
             <span
               className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${
                 missingTreatment
-                  ? 'bg-amber-50 text-amber-800 border-amber-200'
-                  : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                  ? "bg-amber-50 text-amber-800 border-amber-200"
+                  : "bg-emerald-50 text-emerald-800 border-emerald-200"
               }`}
             >
-              {missingTreatment ? 'Add Entry' : 'Ready to Sign'}
+              {missingTreatment ? "Add Entry" : "Ready to Sign"}
             </span>
           </div>
           <p className="text-xs text-slate-500 mt-0.5">
-            Review or edit extracted details below. Dose, route, and extra context are optional.
+            Review or edit extracted details below. Dose, route, and extra
+            context are optional.
           </p>
         </div>
       </div>
@@ -172,7 +219,7 @@ export const DraftClinicalNoteCard: React.FC<DraftClinicalNoteCardProps> = ({
 
           <div className="text-sm leading-relaxed font-sans text-slate-900 bg-white px-3.5 py-2.5 rounded-xl border border-slate-200/80 shadow-sm select-text">
             {extracted.tokens.map((token, idx) => {
-              if (token.tag === 'PROCEDURE') {
+              if (token.tag === "PROCEDURE") {
                 return (
                   <mark
                     key={idx}
@@ -182,7 +229,7 @@ export const DraftClinicalNoteCard: React.FC<DraftClinicalNoteCardProps> = ({
                   </mark>
                 );
               }
-              if (token.tag === 'DRUG') {
+              if (token.tag === "DRUG") {
                 return (
                   <mark
                     key={idx}
@@ -192,7 +239,7 @@ export const DraftClinicalNoteCard: React.FC<DraftClinicalNoteCardProps> = ({
                   </mark>
                 );
               }
-              if (token.tag === 'DOSE') {
+              if (token.tag === "DOSE") {
                 return (
                   <mark
                     key={idx}
@@ -202,7 +249,7 @@ export const DraftClinicalNoteCard: React.FC<DraftClinicalNoteCardProps> = ({
                   </mark>
                 );
               }
-              if (token.tag === 'ROUTE') {
+              if (token.tag === "ROUTE") {
                 return (
                   <mark
                     key={idx}
@@ -212,7 +259,7 @@ export const DraftClinicalNoteCard: React.FC<DraftClinicalNoteCardProps> = ({
                   </mark>
                 );
               }
-              if (token.tag === 'REASON') {
+              if (token.tag === "REASON") {
                 return (
                   <mark
                     key={idx}
@@ -222,7 +269,7 @@ export const DraftClinicalNoteCard: React.FC<DraftClinicalNoteCardProps> = ({
                   </mark>
                 );
               }
-              if (token.tag === 'TIME') {
+              if (token.tag === "TIME") {
                 return (
                   <mark
                     key={idx}
@@ -246,8 +293,8 @@ export const DraftClinicalNoteCard: React.FC<DraftClinicalNoteCardProps> = ({
           id="draft-entity-treatment"
           className={`p-3.5 sm:p-4 rounded-2xl border transition-all ${
             missingTreatment
-              ? 'bg-amber-50/70 border-amber-300 border-l-4 border-l-amber-500'
-              : 'bg-white border-slate-200/90 shadow-sm'
+              ? "bg-amber-50/70 border-amber-300 border-l-4 border-l-amber-500"
+              : "bg-white border-slate-200/90 shadow-sm"
           }`}
         >
           <div className="flex items-center justify-between gap-2 mb-2">
@@ -261,11 +308,11 @@ export const DraftClinicalNoteCard: React.FC<DraftClinicalNoteCardProps> = ({
             <span
               className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
                 missingTreatment
-                  ? 'bg-amber-100 text-amber-900 border-amber-300'
-                  : 'bg-teal-50 text-teal-800 border-teal-200'
+                  ? "bg-amber-100 text-amber-900 border-amber-300"
+                  : "bg-teal-50 text-teal-800 border-teal-200"
               }`}
             >
-              {missingTreatment ? 'Required' : 'Confirmed ✓'}
+              {missingTreatment ? "Required" : "Confirmed ✓"}
             </span>
           </div>
 
@@ -281,7 +328,7 @@ export const DraftClinicalNoteCard: React.FC<DraftClinicalNoteCardProps> = ({
             {selectedTreatment && (
               <button
                 type="button"
-                onClick={() => onChangeTreatment('')}
+                onClick={() => onChangeTreatment("")}
                 aria-label="Clear medication or procedure"
                 className="absolute right-2.5 p-1 rounded-full text-slate-400 hover:text-slate-700 hover:bg-slate-200/60 transition-colors"
               >
@@ -307,13 +354,18 @@ export const DraftClinicalNoteCard: React.FC<DraftClinicalNoteCardProps> = ({
             id="draft-entity-dose"
             className={`p-3.5 sm:p-4 rounded-2xl border shadow-sm space-y-2 transition-all ${
               isMedicationMissingDose
-                ? 'bg-amber-50/60 border-amber-300 border-l-4 border-l-amber-500'
-                : 'border-slate-200/90 bg-white'
+                ? "bg-amber-50/60 border-amber-300 border-l-4 border-l-amber-500"
+                : "border-slate-200/90 bg-white"
             }`}
           >
             <div className="flex items-center justify-between gap-2 flex-wrap">
-              <label htmlFor="input-dose-field" className="text-xs font-bold uppercase tracking-wider text-slate-800 flex items-center gap-1.5">
-                <span className={`w-2 h-2 rounded-full ${isMedicationMissingDose ? 'bg-amber-500' : 'bg-sky-600'}`} />
+              <label
+                htmlFor="input-dose-field"
+                className="text-xs font-bold uppercase tracking-wider text-slate-800 flex items-center gap-1.5"
+              >
+                <span
+                  className={`w-2 h-2 rounded-full ${isMedicationMissingDose ? "bg-amber-500" : "bg-sky-600"}`}
+                />
                 <span>2. Dose</span>
               </label>
               {doseFromBrand && selectedDose ? (
@@ -354,13 +406,13 @@ export const DraftClinicalNoteCard: React.FC<DraftClinicalNoteCardProps> = ({
                   return (
                     <button
                       key={u}
-                      id={`unit-button-${u.replace('/', '-')}`}
+                      id={`unit-button-${u.replace("/", "-")}`}
                       type="button"
                       onClick={() => onSelectUnit(active ? null : u)}
                       className={`px-2 py-1.5 text-xs font-bold rounded-lg border transition-all min-h-[38px] active:scale-95 ${
                         active
-                          ? 'bg-sky-600 text-white border-sky-600 shadow-sm'
-                          : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-sky-50 hover:border-sky-300'
+                          ? "bg-sky-600 text-white border-sky-600 shadow-sm"
+                          : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-sky-50 hover:border-sky-300"
                       }`}
                     >
                       {u}
@@ -377,7 +429,10 @@ export const DraftClinicalNoteCard: React.FC<DraftClinicalNoteCardProps> = ({
             className="p-3.5 sm:p-4 rounded-2xl border border-slate-200/90 bg-white shadow-sm space-y-2"
           >
             <div className="flex items-center justify-between gap-2">
-              <label htmlFor="input-route-field" className="text-xs font-bold uppercase tracking-wider text-slate-800 flex items-center gap-1.5">
+              <label
+                htmlFor="input-route-field"
+                className="text-xs font-bold uppercase tracking-wider text-slate-800 flex items-center gap-1.5"
+              >
                 <span className="w-2 h-2 rounded-full bg-violet-600" />
                 <span>3. Route</span>
               </label>
@@ -389,25 +444,30 @@ export const DraftClinicalNoteCard: React.FC<DraftClinicalNoteCardProps> = ({
             <input
               id="input-route-field"
               type="text"
-              value={selectedRoute && selectedRoute !== 'N/A' ? selectedRoute : ''}
-              onChange={(e) => onSelectRoute(e.target.value ? e.target.value : null)}
+              value={
+                selectedRoute && selectedRoute !== "N/A" ? selectedRoute : ""
+              }
+              onChange={(e) =>
+                onSelectRoute(e.target.value ? e.target.value : null)
+              }
               placeholder="e.g. IV push, IM, Oral, or leave blank"
               className="w-full text-base sm:text-sm font-medium text-slate-900 bg-slate-50/80 border border-slate-200 focus:bg-white focus:border-violet-500 rounded-xl px-3 py-2 focus:ring-4 focus:ring-violet-500/15 focus:outline-none transition-all select-text min-h-[42px]"
             />
 
             <div className="flex flex-wrap gap-1">
               {QUICK_ROUTE_CHIPS.map((item) => {
-                const active = selectedRoute?.toLowerCase() === item.value.toLowerCase();
+                const active =
+                  selectedRoute?.toLowerCase() === item.value.toLowerCase();
                 return (
                   <button
                     key={item.value}
-                    id={`route-chip-${item.value.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`}
+                    id={`route-chip-${item.value.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`}
                     type="button"
                     onClick={() => onSelectRoute(active ? null : item.value)}
                     className={`px-2.5 py-1 text-[11px] font-semibold rounded-lg border transition-all min-h-[30px] active:scale-95 ${
                       active
-                        ? 'bg-violet-600 text-white border-violet-600 shadow-sm'
-                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-violet-50 hover:border-violet-300'
+                        ? "bg-violet-600 text-white border-violet-600 shadow-sm"
+                        : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-violet-50 hover:border-violet-300"
                     }`}
                   >
                     {item.label}
@@ -423,7 +483,10 @@ export const DraftClinicalNoteCard: React.FC<DraftClinicalNoteCardProps> = ({
           {/* 4. INDICATION (FREE INPUT - ZERO BUTTON CLUTTER) */}
           <div className="p-3.5 sm:p-4 rounded-2xl border border-slate-200/90 bg-white shadow-sm space-y-2 flex flex-col justify-between">
             <div className="flex items-center justify-between gap-2">
-              <label htmlFor="input-reason-field" className="text-xs font-bold uppercase tracking-wider text-slate-700 flex items-center gap-1.5">
+              <label
+                htmlFor="input-reason-field"
+                className="text-xs font-bold uppercase tracking-wider text-slate-700 flex items-center gap-1.5"
+              >
                 <span className="w-2 h-2 rounded-full bg-indigo-500" />
                 <span>4. Clinical Indication</span>
               </label>
@@ -435,8 +498,10 @@ export const DraftClinicalNoteCard: React.FC<DraftClinicalNoteCardProps> = ({
             <input
               id="input-reason-field"
               type="text"
-              value={selectedReason || ''}
-              onChange={(e) => onSelectReason(e.target.value ? e.target.value : null)}
+              value={selectedReason || ""}
+              onChange={(e) =>
+                onSelectReason(e.target.value ? e.target.value : null)
+              }
               placeholder="e.g. Seizure, Anaphylaxis, Chest pain, Trauma"
               className="w-full text-base sm:text-sm font-medium capitalize text-slate-900 bg-slate-50/80 border border-slate-200 focus:bg-white focus:border-teal-500 rounded-xl px-3.5 py-2.5 focus:ring-4 focus:ring-teal-500/15 focus:outline-none transition-all select-text min-h-[44px]"
             />
@@ -445,7 +510,10 @@ export const DraftClinicalNoteCard: React.FC<DraftClinicalNoteCardProps> = ({
           {/* 5. TIME GIVEN (MANUAL TYPEABLE TIME + QUICK PILLS) */}
           <div className="p-3.5 sm:p-4 rounded-2xl border border-slate-200/90 bg-white shadow-sm space-y-2 select-text">
             <div className="flex items-center justify-between gap-2">
-              <label htmlFor="input-admin-time" className="text-xs font-bold uppercase tracking-wider text-slate-700 flex items-center gap-1.5">
+              <label
+                htmlFor="input-admin-time"
+                className="text-xs font-bold uppercase tracking-wider text-slate-700 flex items-center gap-1.5"
+              >
                 <Clock className="w-3.5 h-3.5 text-teal-600" />
                 <span>5. Time Given</span>
               </label>
@@ -466,7 +534,9 @@ export const DraftClinicalNoteCard: React.FC<DraftClinicalNoteCardProps> = ({
               <div className="flex items-center gap-1 flex-wrap">
                 <button
                   type="button"
-                  onClick={() => onSetAdministeredTime(new Date().toISOString())}
+                  onClick={() =>
+                    onSetAdministeredTime(new Date().toISOString())
+                  }
                   className="px-2.5 py-1.5 text-xs bg-slate-50 hover:bg-teal-50 text-slate-700 hover:text-teal-800 rounded-lg border border-slate-200 font-semibold min-h-[36px] active:scale-95 transition-all"
                 >
                   Now
@@ -544,18 +614,24 @@ export const DraftClinicalNoteCard: React.FC<DraftClinicalNoteCardProps> = ({
         {/* CLINICAL SAFETY WARNINGS */}
         {safetyWarnings.length > 0 && (
           <div
-            id={hasCriticalSafetyWarning ? 'high-risk-dose-banner' : 'clinical-safety-banner'}
+            id={
+              hasCriticalSafetyWarning
+                ? "high-risk-dose-banner"
+                : "clinical-safety-banner"
+            }
             className={`rounded-2xl p-3.5 sm:p-4 space-y-2.5 animate-in fade-in select-text border border-l-4 ${
               hasCriticalSafetyWarning
-                ? 'bg-red-50 border-red-400 border-l-red-600 shadow-sm'
-                : 'bg-rose-50/90 border-rose-200 border-l-rose-600'
+                ? "bg-red-50 border-red-400 border-l-red-600 shadow-sm"
+                : "bg-rose-50/90 border-rose-200 border-l-rose-600"
             }`}
           >
             <div className="flex items-start gap-2.5">
               <ShieldAlert className="w-5 h-5 text-red-600 flex-shrink-0 mt-0.5" />
               <div className="flex-1">
                 <h4 className="text-xs font-bold text-red-950 uppercase tracking-wide">
-                  {hasCriticalSafetyWarning ? 'High-Risk Emergency Dose Warning' : 'Clinical Safety Alert'}
+                  {hasCriticalSafetyWarning
+                    ? "High-Risk Emergency Dose Warning"
+                    : "Clinical Safety Alert"}
                 </h4>
                 <div className="space-y-1 mt-1 text-xs text-red-900">
                   {safetyWarnings.map((warn, i) => (
@@ -606,16 +682,16 @@ export const DraftClinicalNoteCard: React.FC<DraftClinicalNoteCardProps> = ({
 
         <button
           id="btn-confirm-medication"
-          onClick={onConfirmEntry}
+          onClick={handleConfirmAndSend}
           disabled={!canConfirm}
           className={`min-h-[50px] px-6 py-3 rounded-2xl font-bold text-sm uppercase tracking-wider transition-all duration-200 flex items-center justify-center gap-2 w-full sm:w-auto ${
             canConfirm
-              ? 'bg-gradient-to-r from-teal-700 to-teal-600 hover:from-teal-600 hover:to-emerald-600 text-white shadow-lg shadow-teal-900/20 ring-4 ring-teal-500/15 cursor-pointer active:scale-[0.98]'
-              : 'bg-slate-200/80 text-slate-400 cursor-not-allowed border border-slate-300/70 shadow-none'
+              ? "bg-gradient-to-r from-teal-700 to-teal-600 hover:from-teal-600 hover:to-emerald-600 text-white shadow-lg shadow-teal-900/20 ring-4 ring-teal-500/15 cursor-pointer active:scale-[0.98]"
+              : "bg-slate-200/80 text-slate-400 cursor-not-allowed border border-slate-300/70 shadow-none"
           }`}
         >
           <ShieldCheck className="w-5 h-5" />
-          <span>{isSealing ? 'Saving Entry...' : 'Confirm & Log Entry'}</span>
+          <span>{isSealing ? "Saving Entry..." : "Confirm & Log Entry"}</span>
           {canConfirm && <ArrowRight className="w-4 h-4" />}
         </button>
       </div>
