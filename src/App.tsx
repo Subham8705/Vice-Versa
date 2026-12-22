@@ -2,11 +2,15 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import { Plus, Clock, LogOut, AlertTriangle, RefreshCw } from 'lucide-react';
 import { Header } from './components/Header';
 import { Navigation, type TabType } from './components/Navigation';
-import { CaptureTab } from './components/CaptureTab';
+import { CaptureTab, type SealedDictationBatch } from './components/CaptureTab';
 import {
   ParamedicPatientInfoSection,
   ParamedicVitalsSection,
 } from './components/ParamedicPatientSections';
+import type {
+  DraftPatientDetailsState,
+  PatientDraftFieldKey,
+} from './lib/patientSectionParser';
 import { RunSheetTab } from './components/RunSheetTab';
 import { HospitalDashboard } from './components/HospitalDashboard';
 import { ScannedHandoverPage } from './components/ScannedHandoverPage';
@@ -41,7 +45,13 @@ import {
   startShift,
 } from './lib/db';
 import { subscribeToHospitalFeed } from './lib/hospitalFeed';
-import { buildFHIRMedicationAdministration, exportFHIRJson, formatRunSheetSummary } from './lib/fhir';
+import {
+  buildFHIRBundle,
+  buildFHIRMedicationAdministration,
+  exportFHIRJson,
+  formatRunSheetSummary,
+} from './lib/fhir';
+import { sortRecordsByHLC } from './lib/hlc';
 import { initNERPipeline } from './lib/ner';
 
 function parseScannedRouteFromLocation(): string {
@@ -79,6 +89,26 @@ export function App() {
   const [patientEntryCounts, setPatientEntryCounts] = useState<Record<string, number>>({});
   const [records, setRecords] = useState<ConfirmedRecord[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [pendingPatientDraft, setPendingPatientDraft] =
+    useState<DraftPatientDetailsState | null>(null);
+
+  const handleUpdatePendingPatientDraft = useCallback(
+    (patch: Partial<DraftPatientDetailsState>, touchField?: PatientDraftFieldKey) => {
+      setPendingPatientDraft((prev) => {
+        if (!prev) return prev;
+        const nextTouched = touchField
+          ? Array.from(new Set([...prev.touchedFields, touchField]))
+          : prev.touchedFields;
+        return {
+          ...prev,
+          ...patch,
+          touchedFields: nextTouched,
+          unclearReason: touchField ? null : prev.unclearReason,
+        };
+      });
+    },
+    []
+  );
 
   const activePatientIdRef = useRef(activePatientId);
   const loadSeqRef = useRef(0);
@@ -264,16 +294,25 @@ export function App() {
     };
   }, [authUser?.role]);
 
-  // When a record is confirmed in Paramedic View:
-  const handleRecordSealed = async (sealedRecord: ConfirmedRecord) => {
-    const pid = sealedRecord.patientId || activePatientIdRef.current;
+  // When a dictation batch (1 or more interventions) is confirmed in Paramedic View:
+  const handleBatchSealed = async (batch: SealedDictationBatch) => {
+    const pid =
+      batch.records[0]?.patientId || batch.handover?.patientId || activePatientIdRef.current;
     loadRecords(pid);
-    const handoverRecord = await getLatestHandoverForPatient(pid);
-    const fhirJson = sealedRecord.fhirResource || buildFHIRMedicationAdministration(sealedRecord);
+    const orderedBatch = sortRecordsByHLC(batch.records, 'asc');
+    const primaryRecord = orderedBatch[0];
+    if (!primaryRecord) return;
+    const handoverRecord = batch.handover || (await getLatestHandoverForPatient(pid));
+    const fhirJson =
+      orderedBatch.length > 1
+        ? buildFHIRBundle(orderedBatch)
+        : primaryRecord.fhirResource || buildFHIRMedicationAdministration(primaryRecord);
     const telemetryEvent: AmbulanceTelemetryEvent = {
-      id: sealedRecord.eventId || `telemetry-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+      id: batch.captureGroupId,
+      captureGroupId: batch.captureGroupId,
       timestamp: Date.now(),
-      record: sealedRecord,
+      record: primaryRecord,
+      records: orderedBatch,
       fhirJson,
       receivedAt: new Date().toISOString(),
       handoverRecord,
@@ -290,11 +329,13 @@ export function App() {
   };
 
   const handleSelectPatient = async (patientId: string) => {
+    setPendingPatientDraft(null);
     await persistActivePatientId(patientId);
     await loadRecords(patientId);
   };
 
   const handleCreatePatient = async () => {
+    setPendingPatientDraft(null);
     const newPatient = await createPatient();
     await loadRecords(newPatient.id);
     setSidebarToast(`Created ${newPatient.id} (${newPatient.encounterId})`);
@@ -619,6 +660,8 @@ export function App() {
                   <ParamedicPatientInfoSection
                     key={`pat-info-${activePatient?.id ?? 'none'}-${activePatient?.encounterId ?? 'none'}`}
                     activePatient={activePatient}
+                    pendingPatientDraft={pendingPatientDraft}
+                    onUpdatePendingPatientDraft={handleUpdatePendingPatientDraft}
                     onProfileUpdated={() => loadRecords(activePatientId)}
                   />
                 </section>
@@ -631,7 +674,9 @@ export function App() {
                   <CaptureTab
                     key={`capture-${activePatient?.id ?? 'none'}-${activePatient?.encounterId ?? 'none'}`}
                     activePatient={activePatient}
-                    onRecordSealed={handleRecordSealed}
+                    pendingPatientDraft={pendingPatientDraft}
+                    onPendingPatientDraftChange={setPendingPatientDraft}
+                    onBatchSealed={handleBatchSealed}
                     onNavigateToHospital={() => handleSelectViewMode('hospital')}
                     onNavigateToRunSheet={() => scrollToWorkspaceSection('runsheet')}
                     onNavigateToClinicalInfo={() => scrollToWorkspaceSection('clinical')}

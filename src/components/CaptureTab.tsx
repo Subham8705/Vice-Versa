@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   Mic,
   MicOff,
@@ -19,7 +19,11 @@ import {
   Plus,
   QrCode,
 } from 'lucide-react';
-import { extractMedicationNER, initNERPipeline } from '../lib/ner';
+import {
+  extractMedicationNER,
+  initNERPipeline,
+  retokenizeTreatmentForDisplay,
+} from '../lib/ner';
 import { PROCEDURE_LEXICON } from '../lib/extract';
 import type {
   ExtractedNERResult,
@@ -30,11 +34,15 @@ import type {
   PatientClinicalProfile,
   PatientEncounter,
   UnifiedClinicalHandoverRecord,
+  UnassignedQuantity,
+  VitalSignObservation,
 } from '../lib/types';
-import { checkSafety } from '../lib/safety';
+import { checkSafety, type SiblingDraftRecordRef } from '../lib/safety';
+import { stripVerifiedNonSpeechTags } from '../lib/transcriptSanitizer';
 import { calculateRecordHash } from '../lib/chain';
 import {
-  saveRecord,
+  saveBatchRecordsAndHandover,
+  getLatestRecord,
   getNextPreviousHash,
   getEntriesByPatient,
   getAllRecords,
@@ -55,6 +63,8 @@ import { computeDeterministicEventId, nextHLCTimestamp } from '../lib/hlc';
 import { formatTimeHHMM, formatInterventionDisplay, buildFHIRMedicationAdministration } from '../lib/fhir';
 import {
   getMedAsrSnapshot,
+  getActiveRecordingDeviceLabel,
+  getActiveRecordingRmsLevel,
   inspectMedAsrReadiness,
   prepareMedAsr,
   subscribeMedAsrState,
@@ -63,10 +73,297 @@ import {
   cancelRecording,
   type MedAsrReadinessSnapshot,
 } from '../lib/medasrStt';
+import {
+  disableHandsFreeWake,
+  enableHandsFreeWake,
+  getKwsSnapshot,
+  inspectKwsReadiness,
+  pauseKwsForManualRecording,
+  pauseKwsForReadback,
+  resumeKwsAfterRecording,
+  setKwsCommandHandler,
+  setKwsCommandUnrecognizedHandler,
+  setKwsWakeHandler,
+  startKwsCommandListening,
+  subscribeKwsState,
+  switchKwsMicrophoneDevice,
+} from '../lib/kwsWakeWord';
+import {
+  getPreferredMicDeviceId,
+  listAudioInputDevices,
+  setPreferredMicDeviceId,
+  type AudioInputDeviceOption,
+} from '../lib/audioInputDevice';
+import type { KwsReadinessSnapshot } from '../lib/kwsTypes';
+import {
+  buildDraftReadbackSteps,
+  cancelLocalSpeech,
+  resolveLocalSpeechVoice,
+  speakWithLocalVoice,
+  type DraftReadbackField,
+  type DraftReadbackSnapshot,
+} from '../lib/localReadback';
 import { useNetworkStatus } from '../lib/useNetworkStatus';
-import { DraftClinicalNoteCard } from './DraftClinicalNoteCard';
+import {
+  formatTreatmentTextForDisplay,
+  parseSpokenPatientAndMedicationSections,
+  parseSpelledNameTranscript,
+  tokenizePatientTranscriptSegment,
+  type DraftPatientDetailsState,
+  type PatientDraftFieldKey,
+} from '../lib/patientSectionParser';
+import { DraftClinicalNoteCard, type DraftInterventionItemState } from './DraftClinicalNoteCard';
+
+function buildDraftItemsFromExtraction(result: ExtractedNERResult): DraftInterventionItemState[] {
+  const sourceItems = result.items && result.items.length > 0 ? result.items : null;
+  if (!sourceItems) {
+    return [
+      {
+        id: 'item-1',
+        treatment: result.drug || result.procedureName || '',
+        brandSpoken: result.brandSpoken,
+        drugCode: result.drugCode,
+        dose: result.dose !== null ? String(result.dose) : '',
+        unit: result.unit,
+        doseFromBrand: Boolean(result.doseFromBrand),
+        route: result.route,
+        reason: result.reason,
+        administeredTime: result.administeredAt,
+        additionalDetails: result.additionalDetails || '',
+        negatedAlerts: result.negatedAlerts || [],
+        safetyWarnings: [],
+        safetyAcknowledged: false,
+        isProcedure: Boolean(result.isProcedure && !result.drug),
+        procedureName: result.procedureName ?? null,
+      },
+    ];
+  }
+
+  return sourceItems.map((item, idx) => ({
+    id: item.id || `item-${idx + 1}`,
+    treatment: item.drug || item.procedureName || '',
+    brandSpoken: item.brandSpoken,
+    drugCode: item.drugCode,
+    dose: item.dose !== null ? String(item.dose) : '',
+    unit: item.unit,
+    doseFromBrand: Boolean(item.doseFromBrand),
+    route: item.route,
+    reason: item.reason,
+    administeredTime: item.administeredAt || result.administeredAt,
+    additionalDetails: idx === 0 ? result.additionalDetails || '' : '',
+    negatedAlerts: idx === 0 ? result.negatedAlerts || [] : [],
+    safetyWarnings: [],
+    safetyAcknowledged: false,
+    isProcedure: Boolean(item.isProcedure && !item.drug),
+    procedureName: item.procedureName ?? null,
+  }));
+}
+
+function resolveBatchItemSafety(
+  draftList: DraftInterventionItemState[],
+  existingRecords: ConfirmedRecord[],
+  profile: PatientClinicalProfile | null,
+  patientDraft?: DraftPatientDetailsState | null
+): string[][] {
+  const effectiveAge =
+    patientDraft?.active && patientDraft.touchedFields.includes('age') && patientDraft.age !== null
+      ? patientDraft.age
+      : (profile?.identification.age ?? null);
+  const effectiveAgeUnit =
+    patientDraft?.active && patientDraft.touchedFields.includes('age') && patientDraft.age !== null
+      ? patientDraft.ageUnit
+      : (profile?.identification.ageUnit ?? 'years');
+  const effectiveWeightKg =
+    patientDraft?.active &&
+    patientDraft.touchedFields.includes('weightKg') &&
+    patientDraft.weightKg !== null
+      ? patientDraft.weightKg
+      : (profile?.identification.weightKg ?? null);
+
+  return draftList.map((item) => {
+    const trimmed = item.treatment.trim();
+    const numDose = parseFloat(item.dose);
+    if (!trimmed || !item.dose || !item.unit || !Number.isFinite(numDose) || numDose <= 0) {
+      return [];
+    }
+
+    const siblings: SiblingDraftRecordRef[] = [];
+    for (const other of draftList) {
+      if (other.id === item.id) continue;
+      const otherTrimmed = other.treatment.trim();
+      const otherDose = parseFloat(other.dose);
+      if (!otherTrimmed || !other.unit || !Number.isFinite(otherDose) || otherDose <= 0) {
+        continue;
+      }
+      siblings.push({
+        drug: otherTrimmed,
+        dose: otherDose,
+        unit: other.unit,
+        administeredAt: other.administeredTime || new Date().toISOString(),
+      });
+    }
+
+    const adminDate = item.administeredTime ? new Date(item.administeredTime) : new Date();
+    return checkSafety(trimmed, numDose, item.unit, existingRecords, adminDate, {
+      patientAge: effectiveAge,
+      patientAgeUnit: effectiveAgeUnit,
+      patientWeightKg: effectiveWeightKg,
+      route: item.route,
+      reason: item.reason,
+      siblingDraftItems: siblings,
+    }).warnings;
+  });
+}
+
+function applyPatientDraftToProfile(
+  baseProfile: PatientClinicalProfile,
+  draft: DraftPatientDetailsState
+): PatientClinicalProfile {
+  const touched = new Set<PatientDraftFieldKey>(draft.touchedFields);
+  const identification = { ...baseProfile.identification };
+  const emergency = { ...baseProfile.emergency };
+  const medicalHistory = { ...baseProfile.medicalHistory };
+  const clinicalAssessment = { ...baseProfile.clinicalAssessment };
+
+  if (touched.has('identificationStatus')) {
+    identification.identificationStatus = draft.identificationStatus;
+    if (draft.identificationStatus === 'Unidentified') {
+      identification.fullName = '';
+    }
+  }
+  if (touched.has('fullName') && !draft.nameUncertain && !draft.spellingUnclear) {
+    const cleanName = draft.fullName.trim();
+    identification.fullName = cleanName;
+    if (cleanName && draft.identificationStatus !== 'Unidentified') {
+      identification.identificationStatus = 'Identified';
+    }
+  } else if (
+    (draft.nameUncertain || draft.spellingUnclear) &&
+    !identification.fullName.trim()
+  ) {
+    identification.identificationStatus = 'Unidentified';
+  }
+  if (touched.has('age')) {
+    identification.age = draft.age;
+    identification.ageUnit = draft.ageUnit;
+  }
+  if (touched.has('weightKg')) {
+    identification.weightKg = draft.weightKg;
+  }
+  if (touched.has('gender')) {
+    identification.gender = draft.gender;
+  }
+  if (touched.has('chiefComplaint')) {
+    emergency.chiefComplaint = draft.chiefComplaint.trim();
+  }
+  if (touched.has('emergencyType')) {
+    emergency.emergencyType = draft.emergencyType.trim();
+  }
+  if (touched.has('knownAllergies')) {
+    medicalHistory.knownAllergies = draft.knownAllergies.trim();
+  }
+  if (touched.has('consciousnessLevel')) {
+    clinicalAssessment.consciousnessLevel = draft.consciousnessLevel;
+  }
+  if (touched.has('paramedicAssessmentNotes')) {
+    const incomingNote = draft.paramedicAssessmentNotes.trim();
+    if (incomingNote) {
+      clinicalAssessment.paramedicAssessmentNotes =
+        clinicalAssessment.paramedicAssessmentNotes.trim()
+          ? `${clinicalAssessment.paramedicAssessmentNotes.trim()}\n${incomingNote}`
+          : incomingNote;
+    }
+  }
+
+  return {
+    ...baseProfile,
+    identification,
+    emergency,
+    medicalHistory,
+    clinicalAssessment,
+  };
+}
+
+function formatSealedPatientSummary(draft: DraftPatientDetailsState): string[] {
+  const touched = new Set<PatientDraftFieldKey>(draft.touchedFields);
+  const parts: string[] = [];
+  if (draft.identificationStatus === 'Unidentified' && touched.has('identificationStatus')) {
+    parts.push('Identification: Unidentified patient');
+  } else if (touched.has('fullName') && draft.fullName.trim()) {
+    parts.push(`Name: ${draft.fullName.trim()} (verified)`);
+  }
+  if (touched.has('age') && draft.age !== null) {
+    parts.push(`Age: ${draft.age} ${draft.ageUnit}`);
+  }
+  if (touched.has('gender') && draft.gender) {
+    parts.push(`Sex: ${draft.gender}`);
+  }
+  if (touched.has('weightKg') && draft.weightKg !== null) {
+    parts.push(`Weight: ${draft.weightKg} kg`);
+  }
+  if (touched.has('consciousnessLevel')) {
+    parts.push(`AVPU: ${draft.consciousnessLevel}`);
+  }
+  if (touched.has('chiefComplaint') && draft.chiefComplaint.trim()) {
+    parts.push(`Chief Complaint: ${draft.chiefComplaint.trim()}`);
+  }
+  if (touched.has('knownAllergies') && draft.knownAllergies.trim()) {
+    parts.push(`Allergies: ${draft.knownAllergies.trim()}`);
+  }
+  return parts;
+}
+
+function buildEmptyMedicationExtractionResult(
+  rawText: string,
+  nowIso: string
+): ExtractedNERResult {
+  return {
+    drug: null,
+    drugCode: undefined,
+    dose: null,
+    unit: null,
+    doseFromBrand: false,
+    route: null,
+    reason: null,
+    administeredAt: nowIso,
+    capturedAt: nowIso,
+    rawText,
+    timeType: 'default_now',
+    isProcedure: false,
+    procedureName: null,
+    additionalDetails: '',
+    negatedAlerts: [],
+    items: [],
+    unassignedQuantities: [],
+    extractedFields: {
+      drug: false,
+      dose: false,
+      unit: false,
+      route: false,
+      reason: false,
+      time: false,
+    },
+    engine: 'fallback',
+    modelName: 'patient-section-only',
+    latencyMs: 0,
+    confidence: {
+      drug: 0,
+      dose: 0,
+      route: 0,
+      reason: 0,
+      overall: 0,
+    },
+    tokens: [{ text: rawText, tag: 'O', confidence: 1 }],
+  };
+}
 import { PatientQRModal } from './PatientQRModal';
 import { AcousticTxPanel } from './AcousticTxPanel';
+
+type MicPermissionState = 'checking' | 'granted' | 'prompt' | 'denied' | 'unsupported';
+type VoiceWorkflowPhase = 'idle' | 'speaking_readback' | 'listening_commands';
+
+const BETWEEN_FIELDS_PAUSE_MS = 85;
+const POST_READBACK_COMMAND_DELAY_MS = 450;
 
 const QUICK_TEMPLATES = [
   {
@@ -101,9 +398,18 @@ const QUICK_TEMPLATES = [
   },
 ];
 
+export interface SealedDictationBatch {
+  captureGroupId: string;
+  records: ConfirmedRecord[];
+  handover: UnifiedClinicalHandoverRecord;
+}
+
 interface CaptureTabProps {
   activePatient?: PatientEncounter | null;
-  onRecordSealed: (record: ConfirmedRecord) => void;
+  pendingPatientDraft?: DraftPatientDetailsState | null;
+  onPendingPatientDraftChange?: (next: DraftPatientDetailsState | null) => void;
+  onRecordSealed?: (record: ConfirmedRecord) => void;
+  onBatchSealed?: (batch: SealedDictationBatch) => void;
   onNavigateToHospital?: () => void;
   onNavigateToRunSheet?: () => void;
   onNavigateToClinicalInfo?: () => void;
@@ -113,7 +419,10 @@ interface CaptureTabProps {
 
 export const CaptureTab: React.FC<CaptureTabProps> = ({
   activePatient,
+  pendingPatientDraft,
+  onPendingPatientDraftChange,
   onRecordSealed,
+  onBatchSealed,
   onNavigateToHospital,
   onNavigateToRunSheet,
   onNavigateToClinicalInfo,
@@ -128,33 +437,221 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
   const [medAsrState, setMedAsrState] = useState<MedAsrReadinessSnapshot>(() =>
     getMedAsrSnapshot()
   );
+  const [kwsState, setKwsState] = useState<KwsReadinessSnapshot>(() =>
+    getKwsSnapshot()
+  );
+  const [hasInspectedKws, setHasInspectedKws] = useState(false);
+  const [micPermission, setMicPermission] = useState<MicPermissionState>(() =>
+    typeof navigator === 'undefined' || !navigator.permissions?.query
+      ? 'unsupported'
+      : 'checking'
+  );
+  const [isCapturePageActive, setIsCapturePageActive] = useState<boolean>(() =>
+    typeof document === 'undefined' ? true : document.visibilityState === 'visible'
+  );
   const { isOnline } = useNetworkStatus();
   const [isProcessingAI, setIsProcessingAI] = useState(false);
+  const [voicePhase, setVoicePhase] = useState<VoiceWorkflowPhase>('idle');
+  const [activeReadbackField, setActiveReadbackField] =
+    useState<DraftReadbackField | null>(null);
+  const [activeReadbackItemId, setActiveReadbackItemId] = useState<string | null>(null);
   const [clockNow, setClockNow] = useState(() => new Date());
+
+  const isListeningRef = useRef(isListening);
+  const isStartingMicRef = useRef(isStartingMic);
+  const isTranscribingRef = useRef(isTranscribing);
+  const isCaptureActiveRef = useRef(isCapturePageActive);
+  const voicePhaseRef = useRef<VoiceWorkflowPhase>(voicePhase);
+  const recordingOriginRef = useRef<'manual' | 'wake'>('manual');
+  const autoStartBlockedRef = useRef(false);
+  const isAutoStartingRef = useRef(false);
+  const manualInterruptingKwsRef = useRef(false);
+  const readbackSessionRef = useRef(0);
+  const postSpeechDelayRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const unrecognizedCmdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const wakeSilenceTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  useEffect(() => {
+    isListeningRef.current = isListening;
+  }, [isListening]);
+
+  useEffect(() => {
+    isStartingMicRef.current = isStartingMic;
+  }, [isStartingMic]);
+
+  useEffect(() => {
+    isTranscribingRef.current = isTranscribing;
+  }, [isTranscribing]);
+
+  useEffect(() => {
+    isCaptureActiveRef.current = isCapturePageActive;
+  }, [isCapturePageActive]);
+
+  useEffect(() => {
+    voicePhaseRef.current = voicePhase;
+  }, [voicePhase]);
+
+  const clearWakeAutoStopTimer = useCallback(() => {
+    if (wakeSilenceTimerRef.current !== null) {
+      clearInterval(wakeSilenceTimerRef.current);
+      wakeSilenceTimerRef.current = null;
+    }
+  }, []);
+
+  const attachSilenceAutoStop = useCallback(
+    (
+      onTriggerStop: () => Promise<void>,
+      options?: { noSpeechMs?: number; maxDurationMs?: number; pauseHangoverMs?: number }
+    ) => {
+      const startedAt = Date.now();
+      let heardSpeech = false;
+      let silenceSince: number | null = null;
+      const noSpeechMs = options?.noSpeechMs ?? 6500;
+      const maxDurationMs = options?.maxDurationMs ?? 30000;
+      const pauseHangoverMs = options?.pauseHangoverMs ?? 2100;
+
+      clearWakeAutoStopTimer();
+      wakeSilenceTimerRef.current = setInterval(() => {
+        if (!isListeningRef.current || !isCaptureActiveRef.current) {
+          clearWakeAutoStopTimer();
+          return;
+        }
+        const now = Date.now();
+        const elapsedMs = now - startedAt;
+        const rms = getActiveRecordingRmsLevel();
+        if (rms !== null) {
+          if (rms >= 0.0045) {
+            heardSpeech = true;
+            silenceSince = null;
+          } else if (heardSpeech) {
+            if (rms >= 0.0035) {
+              silenceSince = null;
+            } else if (silenceSince === null) {
+              silenceSince = now;
+            } else if (now - silenceSince >= pauseHangoverMs) {
+              clearWakeAutoStopTimer();
+              void onTriggerStop();
+              return;
+            }
+          } else if (elapsedMs >= noSpeechMs) {
+            clearWakeAutoStopTimer();
+            void onTriggerStop();
+            return;
+          }
+        }
+        if (elapsedMs >= maxDurationMs) {
+          clearWakeAutoStopTimer();
+          void onTriggerStop();
+        }
+      }, 150);
+    },
+    [clearWakeAutoStopTimer]
+  );
+
+  const clearVoiceWorkflowTimers = useCallback(() => {
+    if (postSpeechDelayRef.current !== null) {
+      clearTimeout(postSpeechDelayRef.current);
+      postSpeechDelayRef.current = null;
+    }
+    if (unrecognizedCmdTimerRef.current !== null) {
+      clearTimeout(unrecognizedCmdTimerRef.current);
+      unrecognizedCmdTimerRef.current = null;
+    }
+  }, []);
+
+  const cancelReadbackAndCommandFlow = useCallback(() => {
+    readbackSessionRef.current += 1;
+    clearVoiceWorkflowTimers();
+    cancelLocalSpeech();
+    voicePhaseRef.current = 'idle';
+    setVoicePhase('idle');
+    setActiveReadbackField(null);
+    setActiveReadbackItemId(null);
+  }, [clearVoiceWorkflowTimers]);
 
   // Extracted draft record state
   const [extracted, setExtracted] = useState<ExtractedNERResult | null>(null);
+  const [availableMics, setAvailableMics] = useState<AudioInputDeviceOption[]>([]);
+  const [selectedMicId, setSelectedMicId] = useState<string>(() => getPreferredMicDeviceId());
 
-  // Unified draft fields
-  const [selectedTreatment, setSelectedTreatment] = useState<string>('');
-  const [brandSpoken, setBrandSpoken] = useState<string | undefined>(undefined);
-  const [drugCode, setDrugCode] = useState<string | undefined>(undefined);
-  const [selectedDose, setSelectedDose] = useState<string>('');
-  const [selectedUnit, setSelectedUnit] = useState<MedUnit | null>(null);
-  const [doseFromBrand, setDoseFromBrand] = useState<boolean>(false);
-  const [selectedRoute, setSelectedRoute] = useState<MedRoute | null>(null);
-  const [selectedReason, setSelectedReason] = useState<MedReason | null>(null);
-  const [administeredTime, setAdministeredTime] = useState<string>('');
-  const [additionalDetails, setAdditionalDetails] = useState<string>('');
-  const [negatedAlerts, setNegatedAlerts] = useState<string[]>([]);
-
-  // Safety & override
-  const [safetyWarnings, setSafetyWarnings] = useState<string[]>([]);
-  const [safetyAcknowledged, setSafetyAcknowledged] = useState(false);
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) {
+      return;
+    }
+    let cancelled = false;
+    const refreshDevices = () => {
+      void listAudioInputDevices().then((devices) => {
+        if (!cancelled) {
+          setAvailableMics(devices);
+        }
+      });
+    };
+    refreshDevices();
+    navigator.mediaDevices.addEventListener?.('devicechange', refreshDevices);
+    return () => {
+      cancelled = true;
+      navigator.mediaDevices.removeEventListener?.('devicechange', refreshDevices);
+    };
+  }, [micPermission, kwsState.activeDeviceLabel, isListening]);
+  const [draftItems, setDraftItems] = useState<DraftInterventionItemState[]>([]);
+  const [unassignedQuantities, setUnassignedQuantities] = useState<UnassignedQuantity[]>([]);
+  const [localPatientDraft, setLocalPatientDraft] = useState<DraftPatientDetailsState | null>(null);
+  const patientDraft = onPendingPatientDraftChange
+    ? (pendingPatientDraft ?? null)
+    : localPatientDraft;
+  const setPatientDraft = useCallback(
+    (
+      nextOrUpdater:
+        | DraftPatientDetailsState
+        | null
+        | ((prev: DraftPatientDetailsState | null) => DraftPatientDetailsState | null)
+    ) => {
+      if (onPendingPatientDraftChange) {
+        const nextVal =
+          typeof nextOrUpdater === 'function'
+            ? nextOrUpdater(liveDraftRef.current.patientDraft)
+            : nextOrUpdater;
+        onPendingPatientDraftChange(nextVal);
+      } else {
+        setLocalPatientDraft(nextOrUpdater);
+      }
+    },
+    [onPendingPatientDraftChange]
+  );
+  const [sectionUnclearReason, setSectionUnclearReason] = useState<string | null>(null);
+  const [isListeningForSpelling, setIsListeningForSpelling] = useState(false);
 
   // Sealing state
   const [isSealing, setIsSealing] = useState(false);
-  const [sealedSuccess, setSealedSuccess] = useState<ConfirmedRecord | null>(null);
+  const [sealedSuccess, setSealedSuccess] = useState<ConfirmedRecord[] | null>(null);
+  const [sealedPatientSummary, setSealedPatientSummary] = useState<string[] | null>(null);
+  const voiceCaptureIntentRef = useRef<'dictation' | 'spell_name'>('dictation');
+
+  const liveDraftRef = useRef({
+    extracted,
+    inputText,
+    draftItems,
+    unassignedQuantities,
+    patientDraft,
+    sectionUnclearReason,
+    isSealing,
+  });
+
+  useEffect(() => {
+    liveDraftRef.current = {
+      extracted,
+      inputText,
+      draftItems,
+      unassignedQuantities,
+      patientDraft,
+      sectionUnclearReason,
+      isSealing,
+    };
+  });
+
+  const handleConfirmEntryRef = useRef<
+    (options?: { restoreCommandListeningOnError?: boolean }) => Promise<boolean>
+  >(async () => false);
 
   // Inline Patient Clinical Details state (synced with IndexedDB PatientClinicalProfile)
   const [patientProfile, setPatientProfile] = useState<PatientClinicalProfile | null>(null);
@@ -176,17 +673,28 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
   useEffect(() => {
     const pid = activePatient?.id;
     if (!pid) {
-      setPatientProfile(null);
       return;
     }
     let cancelled = false;
-    getPatientClinicalProfile(pid, activePatient?.encounterId)
-      .then((p) => {
-        if (!cancelled) setPatientProfile(p);
-      })
-      .catch(() => undefined);
+    const loadProfile = () => {
+      getPatientClinicalProfile(pid, activePatient?.encounterId)
+        .then((p) => {
+          if (!cancelled) setPatientProfile(p);
+        })
+        .catch(() => undefined);
+    };
+    loadProfile();
+
+    const handleProfileUpdated = (event: Event) => {
+      const detail = (event as CustomEvent<{ patientId?: string }>).detail;
+      if (!detail?.patientId || detail.patientId === pid) {
+        loadProfile();
+      }
+    };
+    window.addEventListener('f2r-patient-profile-updated', handleProfileUpdated);
     return () => {
       cancelled = true;
+      window.removeEventListener('f2r-patient-profile-updated', handleProfileUpdated);
     };
   }, [activePatient?.id, activePatient?.encounterId]);
 
@@ -305,30 +813,1279 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
     initNERPipeline().catch(() => undefined);
   }, []);
 
-  // Subscribe to on-device MedASR readiness and clean up microphone on unmount
+  const refreshMicPermission = useCallback(
+    async (hintGranted?: boolean, hintDenied?: boolean): Promise<MicPermissionState> => {
+      if (typeof navigator !== 'undefined' && navigator.permissions?.query) {
+        try {
+          const status = await navigator.permissions.query({
+            name: 'microphone' as PermissionName,
+          });
+          const mapped: MicPermissionState =
+            status.state === 'granted' || status.state === 'denied' || status.state === 'prompt'
+              ? status.state
+              : 'unsupported';
+          setMicPermission(mapped);
+          if (mapped === 'granted') {
+            autoStartBlockedRef.current = false;
+          }
+          return mapped;
+        } catch {
+          // Permissions API query for microphone not supported on this browser.
+        }
+      }
+
+      if (hintGranted) {
+        autoStartBlockedRef.current = false;
+        setMicPermission('granted');
+        return 'granted';
+      }
+      if (hintDenied) {
+        setMicPermission('denied');
+        return 'denied';
+      }
+
+      setMicPermission((prev) => (prev === 'checking' ? 'unsupported' : prev));
+      return 'unsupported';
+    },
+    []
+  );
+
+  // Watch browser microphone permission status so KWS starts automatically once granted
   useEffect(() => {
-    const unsubscribe = subscribeMedAsrState(setMedAsrState);
-    void inspectMedAsrReadiness();
+    let mounted = true;
+    let statusObj: PermissionStatus | null = null;
+    let onChange: (() => void) | null = null;
+
+    if (typeof navigator === 'undefined' || !navigator.permissions?.query) {
+      return;
+    }
+
+    navigator.permissions
+      .query({ name: 'microphone' as PermissionName })
+      .then((status) => {
+        if (!mounted) return;
+        statusObj = status;
+        const applyState = () => {
+          const nextState: MicPermissionState =
+            status.state === 'granted' || status.state === 'denied' || status.state === 'prompt'
+              ? status.state
+              : 'unsupported';
+          setMicPermission(nextState);
+          if (nextState === 'granted') {
+            autoStartBlockedRef.current = false;
+          }
+        };
+        applyState();
+        onChange = applyState;
+        status.addEventListener?.('change', onChange);
+      })
+      .catch(() => {
+        if (mounted) {
+          setMicPermission('unsupported');
+        }
+      });
+
     return () => {
-      unsubscribe();
-      cancelRecording();
+      mounted = false;
+      if (statusObj && onChange) {
+        statusObj.removeEventListener?.('change', onChange);
+      }
     };
   }, []);
 
+  // Track active visibility and tear down mic/KWS resources when leaving or backgrounding
+  useEffect(() => {
+    const deactivateForInactivePage = () => {
+      isCaptureActiveRef.current = false;
+      setIsCapturePageActive(false);
+      clearWakeAutoStopTimer();
+      cancelReadbackAndCommandFlow();
+      if (isListeningRef.current || isStartingMicRef.current) {
+        cancelRecording();
+        setIsListening(false);
+        setIsStartingMic(false);
+      }
+      void disableHandsFreeWake();
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        autoStartBlockedRef.current = false;
+        isCaptureActiveRef.current = true;
+        setIsCapturePageActive(true);
+        void inspectKwsReadiness();
+        void refreshMicPermission();
+      } else {
+        deactivateForInactivePage();
+      }
+    };
+
+    const handlePageHide = () => {
+      deactivateForInactivePage();
+    };
+
+    const handlePageShow = () => {
+      const visible = typeof document === 'undefined' ? true : document.visibilityState === 'visible';
+      autoStartBlockedRef.current = false;
+      isCaptureActiveRef.current = visible;
+      setIsCapturePageActive(visible);
+      if (visible) {
+        void inspectKwsReadiness();
+        void refreshMicPermission();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    document.addEventListener('freeze', handlePageHide);
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('pageshow', handlePageShow);
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      document.removeEventListener('freeze', handlePageHide);
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('pageshow', handlePageShow);
+    };
+  }, [clearWakeAutoStopTimer, cancelReadbackAndCommandFlow, refreshMicPermission]);
+
+  // Reset retry guard when network connectivity returns
+  useEffect(() => {
+    if (isOnline) {
+      autoStartBlockedRef.current = false;
+    }
+  }, [isOnline]);
+
+  // Subscribe to on-device MedASR + KWS readiness and clean up microphone & TTS on unmount
+  useEffect(() => {
+    let mounted = true;
+    const unsubscribeMedAsr = subscribeMedAsrState(setMedAsrState);
+    const unsubscribeKws = subscribeKwsState(setKwsState);
+    void inspectMedAsrReadiness();
+    void inspectKwsReadiness().finally(() => {
+      if (mounted) setHasInspectedKws(true);
+    });
+    return () => {
+      mounted = false;
+      isCaptureActiveRef.current = false;
+      clearWakeAutoStopTimer();
+      cancelReadbackAndCommandFlow();
+      setKwsWakeHandler(null);
+      setKwsCommandHandler(null);
+      unsubscribeMedAsr();
+      unsubscribeKws();
+      cancelRecording();
+      void disableHandsFreeWake();
+    };
+  }, [clearWakeAutoStopTimer, cancelReadbackAndCommandFlow]);
+
+  const buildSnapshotFromLiveRefs = useCallback((): DraftReadbackSnapshot => {
+    const live = liveDraftRef.current;
+    const primary = live.draftItems[0];
+    return {
+      transcript: live.extracted?.rawText || live.inputText,
+      items: live.draftItems.map((it) => ({
+        id: it.id,
+        treatment: it.treatment,
+        brandSpoken: it.brandSpoken,
+        isProcedure: Boolean(it.isProcedure),
+        dose: it.dose,
+        unit: it.unit,
+        doseFromBrand: it.doseFromBrand,
+        route: it.route,
+        reason: it.reason,
+        administeredTime: it.administeredTime,
+        additionalDetails: it.additionalDetails,
+        negatedAlerts: it.negatedAlerts,
+        safetyWarnings: it.safetyWarnings,
+      })),
+      unassignedQuantities: live.unassignedQuantities,
+      patientDetails: live.patientDraft ?? null,
+      sectionUnclearReason: live.sectionUnclearReason ?? null,
+      treatment: primary?.treatment || '',
+      brandSpoken: primary?.brandSpoken,
+      isProcedure: Boolean(primary?.isProcedure),
+      dose: primary?.dose || '',
+      unit: primary?.unit || null,
+      doseFromBrand: Boolean(primary?.doseFromBrand),
+      route: primary?.route || null,
+      reason: primary?.reason || null,
+      administeredTime: primary?.administeredTime || '',
+      additionalDetails: primary?.additionalDetails || '',
+      negatedAlerts: primary?.negatedAlerts || [],
+      safetyWarnings: primary?.safetyWarnings || [],
+    };
+  }, []);
+
+  const clearUnconfirmedDraft = useCallback(() => {
+    setExtracted(null);
+    setInputText('');
+    setDraftItems([]);
+    setUnassignedQuantities([]);
+    setPatientDraft(null);
+    setSectionUnclearReason(null);
+    setIsListeningForSpelling(false);
+    voiceCaptureIntentRef.current = 'dictation';
+    setActiveReadbackField(null);
+    setActiveReadbackItemId(null);
+  }, []);
+
+  const handleCancelDraft = useCallback(() => {
+    if (isSealing) return;
+    cancelReadbackAndCommandFlow();
+    clearUnconfirmedDraft();
+    setSpeechError(null);
+    if (isCaptureActiveRef.current) {
+      void resumeKwsAfterRecording();
+    }
+  }, [cancelReadbackAndCommandFlow, clearUnconfirmedDraft, isSealing]);
+
+  const waitBriefly = (ms: number): Promise<void> =>
+    new Promise((resolve) => {
+      if (postSpeechDelayRef.current !== null) {
+        clearTimeout(postSpeechDelayRef.current);
+      }
+      postSpeechDelayRef.current = setTimeout(() => {
+        postSpeechDelayRef.current = null;
+        resolve();
+      }, ms);
+    });
+
+  const speakNoticeAndResumeCommands = useCallback(
+    async (
+      noticeText: string,
+      statusMessage: string,
+      highlightField: DraftReadbackField | null,
+      highlightItemId: string | null = null
+    ) => {
+      const sessionId = ++readbackSessionRef.current;
+      clearVoiceWorkflowTimers();
+      cancelLocalSpeech();
+      const isCancelled = () =>
+        sessionId !== readbackSessionRef.current || !isCaptureActiveRef.current;
+
+      setSpeechError(statusMessage);
+      setActiveReadbackField(highlightField);
+      setActiveReadbackItemId(highlightItemId);
+      voicePhaseRef.current = 'speaking_readback';
+      setVoicePhase('speaking_readback');
+
+      await pauseKwsForReadback();
+      if (isCancelled()) return;
+
+      const voice = await resolveLocalSpeechVoice(1500, isCancelled);
+      if (isCancelled()) return;
+
+      if (voice) {
+        try {
+          await speakWithLocalVoice({
+            text: noticeText,
+            voice,
+            isCancelled,
+          });
+        } catch {
+          // Non-fatal: keep draft open and fall back to on-screen notice
+        }
+        if (isCancelled()) return;
+        await waitBriefly(POST_READBACK_COMMAND_DELAY_MS);
+        if (isCancelled()) return;
+      }
+
+      // Restore command-only listening while the unresolved draft remains open (never wake mode).
+      let restartedCommands = false;
+      try {
+        restartedCommands = await startKwsCommandListening();
+      } catch {
+        restartedCommands = false;
+      }
+      if (isCancelled()) return;
+
+      setActiveReadbackField(highlightField);
+      setActiveReadbackItemId(highlightItemId);
+      if (restartedCommands) {
+        voicePhaseRef.current = 'listening_commands';
+        setVoicePhase('listening_commands');
+      } else {
+        voicePhaseRef.current = 'idle';
+        setVoicePhase('idle');
+        await pauseKwsForReadback();
+      }
+    },
+    [clearVoiceWorkflowTimers]
+  );
+
+  const runDraftReadbackAndCommands = useCallback(
+    async (snapshot: DraftReadbackSnapshot) => {
+      const sessionId = ++readbackSessionRef.current;
+      clearVoiceWorkflowTimers();
+      cancelLocalSpeech();
+
+      const isCancelled = () =>
+        sessionId !== readbackSessionRef.current || !isCaptureActiveRef.current;
+
+      voicePhaseRef.current = 'speaking_readback';
+      setVoicePhase('speaking_readback');
+      setActiveReadbackField(null);
+      setActiveReadbackItemId(null);
+
+      await pauseKwsForReadback();
+      if (isCancelled()) return;
+
+      const voice = await resolveLocalSpeechVoice(1500, isCancelled);
+      if (isCancelled()) return;
+
+      if (!voice) {
+        setActiveReadbackField(null);
+        setActiveReadbackItemId(null);
+        voicePhaseRef.current = 'idle';
+        setVoicePhase('idle');
+        setSpeechError(
+          'Local offline voice unavailable — review, confirm, or cancel the open draft on screen.'
+        );
+        await pauseKwsForReadback();
+        return;
+      }
+
+      const steps = buildDraftReadbackSteps(snapshot);
+      let readbackFailureMessage: string | null = null;
+      try {
+        for (const step of steps) {
+          if (isCancelled()) return;
+          setActiveReadbackField(step.field);
+          setActiveReadbackItemId(step.itemId ?? null);
+          await speakWithLocalVoice({
+            text: step.text,
+            voice,
+            isCancelled,
+          });
+          if (isCancelled()) return;
+          await waitBriefly(BETWEEN_FIELDS_PAUSE_MS);
+        }
+
+        if (isCancelled()) return;
+        setActiveReadbackField(null);
+        setActiveReadbackItemId(null);
+        await speakWithLocalVoice({
+          text: snapshot.patientDetails?.active
+            ? 'Say Confirm entry, Cancel entry, Repeat details, or Spell the name.'
+            : 'Say Confirm entry, Cancel entry, or Repeat details.',
+          voice,
+          isCancelled,
+        });
+      } catch (err) {
+        if (isCancelled()) return;
+        cancelLocalSpeech();
+        setActiveReadbackField(null);
+        setActiveReadbackItemId(null);
+        readbackFailureMessage =
+          err instanceof Error && err.message && err.message !== 'Readback cancelled.'
+            ? err.message
+            : 'Voice readback could not complete.';
+      }
+
+      if (isCancelled()) return;
+      await waitBriefly(POST_READBACK_COMMAND_DELAY_MS);
+      if (isCancelled()) return;
+
+      let commandStarted = false;
+      try {
+        commandStarted = await startKwsCommandListening();
+      } catch {
+        commandStarted = false;
+      }
+
+      if (isCancelled()) return;
+
+      if (!commandStarted) {
+        voicePhaseRef.current = 'idle';
+        setVoicePhase('idle');
+        setSpeechError(
+          readbackFailureMessage
+            ? `${readbackFailureMessage} Command listening is unavailable — confirm or cancel the draft on screen.`
+            : 'Voice command listening unavailable — review, confirm, or cancel the open draft on screen.'
+        );
+        await pauseKwsForReadback();
+        return;
+      }
+
+      if (readbackFailureMessage) {
+        setSpeechError(
+          `${readbackFailureMessage} Say "Confirm entry", "Cancel entry", or "Repeat details", or confirm on screen.`
+        );
+      }
+
+      // Keep command listening active without a timeout while this draft remains open.
+      voicePhaseRef.current = 'listening_commands';
+      setVoicePhase('listening_commands');
+    },
+    [clearVoiceWorkflowTimers]
+  );
+
+  const activePatientId = activePatient?.id;
+  const activeEncounterId = activePatient?.encounterId;
+
+  // Extract clinical draft cleanly from text; splits Patient details vs Medication details first
+  const extractIntoDraft = useCallback(
+    async (textToProcess: string): Promise<DraftReadbackSnapshot | null> => {
+      if (liveDraftRef.current.extracted !== null) {
+        return null;
+      }
+      const text = stripVerifiedNonSpeechTags(textToProcess);
+      if (!text) return null;
+
+      const parsedSections = parseSpokenPatientAndMedicationSections(text);
+
+      setIsProcessingAI(true);
+      try {
+        // Patient-details-only utterance: do NOT run medication NER or fabricate a medication row.
+        if (parsedSections.hasPatientSection && !parsedSections.hasMedicationSection) {
+          if (liveDraftRef.current.extracted !== null) {
+            return null;
+          }
+          await pauseKwsForReadback();
+          const nowIso = new Date().toISOString();
+          const noteDisplayText = parsedSections.normalizedNoteText;
+          const tokenizedPatient = tokenizePatientTranscriptSegment(
+            noteDisplayText,
+            parsedSections.normalizedPatientBody || parsedSections.patientSectionText,
+            parsedSections.patientDraft,
+            parsedSections.normalizedPatientHighlightSpans
+          );
+          const nextPatientDraft = parsedSections.patientDraft
+            ? {
+                ...parsedSections.patientDraft,
+                unmatchedHighlightFields: tokenizedPatient.unmatchedFields,
+              }
+            : null;
+          const patientOnlyResult: ExtractedNERResult = {
+            ...buildEmptyMedicationExtractionResult(
+              parsedSections.rawSanitized,
+              nowIso
+            ),
+            normalizedNoteText: noteDisplayText,
+            displayTokens: tokenizedPatient.tokens,
+          };
+
+          setExtracted(patientOnlyResult);
+          setPatientDraft(nextPatientDraft);
+          setSectionUnclearReason(parsedSections.sectionUnclearReason);
+          setDraftItems([]);
+          setUnassignedQuantities([]);
+          setSealedSuccess(null);
+          setSealedPatientSummary(null);
+
+          return {
+            transcript: noteDisplayText,
+            items: [],
+            unassignedQuantities: [],
+            patientDetails: nextPatientDraft,
+            sectionUnclearReason: parsedSections.sectionUnclearReason,
+            treatment: '',
+            isProcedure: false,
+            dose: '',
+            unit: null,
+            doseFromBrand: false,
+            route: null,
+            reason: null,
+            administeredTime: nowIso,
+            additionalDetails: '',
+            negatedAlerts: [],
+            safetyWarnings: [],
+          };
+        }
+
+        const medInputText = parsedSections.hasMedicationSection
+          ? parsedSections.medicationSectionText
+          : parsedSections.rawSanitized;
+
+        let medResult: ExtractedNERResult;
+        const nextUnclearReason = parsedSections.sectionUnclearReason;
+        let nextPatientDraft = parsedSections.patientDraft;
+        const noteDisplayText = parsedSections.normalizedNoteText;
+        if (!medInputText.trim()) {
+          const nowIso = new Date().toISOString();
+          const tokenizedPatient = tokenizePatientTranscriptSegment(
+            noteDisplayText,
+            parsedSections.normalizedPatientBody || parsedSections.patientSectionText,
+            parsedSections.patientDraft,
+            parsedSections.normalizedPatientHighlightSpans
+          );
+          if (nextPatientDraft) {
+            nextPatientDraft = {
+              ...nextPatientDraft,
+              unmatchedHighlightFields: tokenizedPatient.unmatchedFields,
+            };
+          }
+          medResult = {
+            ...buildEmptyMedicationExtractionResult(
+              parsedSections.rawSanitized,
+              nowIso
+            ),
+            normalizedNoteText: noteDisplayText,
+            displayTokens: tokenizedPatient.tokens,
+          };
+        } else {
+          // Always extract medication & time from unmodified section text while preserving canonical rawText.
+          const rawMedResult = await extractMedicationNER(medInputText, new Date());
+          const displayMedText =
+            formatTreatmentTextForDisplay(medInputText, rawMedResult, {
+              ensurePeriod: parsedSections.hasSectionMarkers,
+            }) || medInputText;
+          const medTokens =
+            displayMedText === medInputText
+              ? rawMedResult.tokens
+              : retokenizeTreatmentForDisplay(displayMedText, rawMedResult);
+
+          const rawFormattedMedBlock = parsedSections.medicationSectionText
+            ? `[TREATMENT INFO] ${formatTreatmentTextForDisplay(
+                parsedSections.medicationSectionText,
+                undefined,
+                { ensurePeriod: true }
+              )} [/TREATMENT INFO]`
+            : '[TREATMENT INFO] [/TREATMENT INFO]';
+          const nextFormattedMedBlock = `[TREATMENT INFO] ${displayMedText} [/TREATMENT INFO]`;
+          const finalNoteDisplayText = parsedSections.hasSectionMarkers
+            ? parsedSections.normalizedNoteText.replace(
+                rawFormattedMedBlock,
+                nextFormattedMedBlock
+              )
+            : displayMedText;
+
+          const medIdx = parsedSections.hasSectionMarkers
+            ? finalNoteDisplayText.indexOf(displayMedText)
+            : -1;
+          let displayTokens = medTokens;
+          if (parsedSections.hasSectionMarkers && medIdx >= 0) {
+            const prefixText = finalNoteDisplayText.slice(0, medIdx);
+            const suffixStart = medIdx + displayMedText.length;
+            const suffixText =
+              suffixStart < finalNoteDisplayText.length
+                ? finalNoteDisplayText.slice(suffixStart)
+                : '';
+            const patientSource =
+              parsedSections.normalizedPatientBody || parsedSections.patientSectionText;
+            const tokenizedPrefix = prefixText
+              ? tokenizePatientTranscriptSegment(
+                  prefixText,
+                  patientSource,
+                  parsedSections.patientDraft,
+                  parsedSections.normalizedPatientHighlightSpans
+                )
+              : { tokens: [], unmatchedFields: [] };
+            const tokenizedSuffix = suffixText
+              ? tokenizePatientTranscriptSegment(
+                  suffixText,
+                  patientSource,
+                  parsedSections.patientDraft,
+                  parsedSections.normalizedPatientHighlightSpans
+                )
+              : { tokens: [], unmatchedFields: [] };
+            if (nextPatientDraft) {
+              const mergedUnmatched = prefixText.toLowerCase().includes('[patient info]')
+                ? tokenizedPrefix.unmatchedFields
+                : tokenizedSuffix.unmatchedFields;
+              nextPatientDraft = {
+                ...nextPatientDraft,
+                unmatchedHighlightFields: mergedUnmatched,
+              };
+            }
+            displayTokens = [
+              ...tokenizedPrefix.tokens,
+              ...medTokens,
+              ...tokenizedSuffix.tokens,
+            ];
+          }
+          medResult = {
+            ...rawMedResult,
+            rawText: parsedSections.rawSanitized,
+            normalizedNoteText: finalNoteDisplayText,
+            displayTokens,
+          };
+        }
+
+        // Re-check guard before overwriting state if another draft opened concurrently.
+        if (liveDraftRef.current.extracted !== null) {
+          return null;
+        }
+        // Keep wake listening paused as soon as an unresolved draft opens.
+        await pauseKwsForReadback();
+        setExtracted(medResult);
+        setPatientDraft(nextPatientDraft);
+        setSectionUnclearReason(nextUnclearReason);
+        setSealedSuccess(null);
+        setSealedPatientSummary(null);
+
+        const initialItems = medInputText.trim()
+          ? buildDraftItemsFromExtraction(medResult)
+          : [];
+        const initialUnassigned = medResult.unassignedQuantities || [];
+        const hasAnyDoseCandidate = initialItems.some(
+          (item) => item.treatment.trim() && item.dose && item.unit
+        );
+
+        let itemWarnings: string[][] = initialItems.map(() => []);
+        if (hasAnyDoseCandidate) {
+          const [records, latestProfile] = await Promise.all([
+            activePatientId ? getEntriesByPatient(activePatientId) : getAllRecords(),
+            !embeddedUnifiedMode && patientProfile
+              ? Promise.resolve(patientProfile)
+              : activePatientId
+              ? getPatientClinicalProfile(activePatientId, activeEncounterId).catch(
+                  () => patientProfile
+                )
+              : Promise.resolve(patientProfile),
+          ]);
+          itemWarnings = resolveBatchItemSafety(
+            initialItems,
+            records,
+            latestProfile ?? null,
+            parsedSections.patientDraft
+          );
+        }
+
+        const populatedItems = initialItems.map((item, idx) => ({
+          ...item,
+          safetyWarnings: itemWarnings[idx] || [],
+          safetyAcknowledged: false,
+        }));
+
+        setDraftItems(populatedItems);
+        setUnassignedQuantities(initialUnassigned);
+
+        const primary = populatedItems[0];
+        return {
+          transcript: medResult.normalizedNoteText || medResult.rawText,
+          items: populatedItems.map((it) => ({
+            id: it.id,
+            treatment: it.treatment,
+            brandSpoken: it.brandSpoken,
+            isProcedure: Boolean(it.isProcedure),
+            dose: it.dose,
+            unit: it.unit,
+            doseFromBrand: it.doseFromBrand,
+            route: it.route,
+            reason: it.reason,
+            administeredTime: it.administeredTime,
+            additionalDetails: it.additionalDetails,
+            negatedAlerts: it.negatedAlerts,
+            safetyWarnings: it.safetyWarnings,
+          })),
+          unassignedQuantities: initialUnassigned,
+          patientDetails: nextPatientDraft,
+          sectionUnclearReason: nextUnclearReason,
+          treatment: primary?.treatment || '',
+          brandSpoken: primary?.brandSpoken,
+          isProcedure: Boolean(primary?.isProcedure),
+          dose: primary?.dose || '',
+          unit: primary?.unit || null,
+          doseFromBrand: Boolean(primary?.doseFromBrand),
+          route: primary?.route || null,
+          reason: primary?.reason || null,
+          administeredTime: primary?.administeredTime || medResult.administeredAt,
+          additionalDetails: primary?.additionalDetails || '',
+          negatedAlerts: primary?.negatedAlerts || [],
+          safetyWarnings: primary?.safetyWarnings || [],
+        };
+      } catch (err) {
+        console.error('Error in edge NER extraction:', err);
+        return null;
+      } finally {
+        setIsProcessingAI(false);
+      }
+    },
+    [activePatientId, activeEncounterId, embeddedUnifiedMode, patientProfile]
+  );
+
+  const finishRecordingAndTranscribe = useCallback(async () => {
+    clearWakeAutoStopTimer();
+    const origin = recordingOriginRef.current;
+    const captureIntent = voiceCaptureIntentRef.current;
+    recordingOriginRef.current = 'manual';
+    voiceCaptureIntentRef.current = 'dictation';
+    setIsListening(false);
+    setIsListeningForSpelling(false);
+    setIsTranscribing(true);
+    setSpeechError(null);
+
+    let extractedSnapshot: DraftReadbackSnapshot | null = null;
+    let spellingFailureNotice: string | null = null;
+    try {
+      const { text, latencyMs, durationSec, model } = await stopAndTranscribe();
+      console.info('[F2R MedASR STT]', {
+        model,
+        latencyMs,
+        durationSec: Number(durationSec.toFixed(2)),
+        hasText: Boolean(text),
+        intent: captureIntent,
+      });
+
+      if (captureIntent === 'spell_name') {
+        const currentDraft = liveDraftRef.current.patientDraft;
+        const basePatientDraft: DraftPatientDetailsState = currentDraft || {
+          active: true,
+          fullName: '',
+          identificationStatus: 'Identified',
+          age: null,
+          ageUnit: 'years',
+          weightKg: null,
+          gender: '',
+          chiefComplaint: '',
+          emergencyType: '',
+          knownAllergies: '',
+          consciousnessLevel: 'Unknown',
+          paramedicAssessmentNotes: '',
+          touchedFields: [],
+          nameVerified: false,
+          nameWasSpelled: false,
+          nameLetters: [],
+          spellingUnclear: false,
+          unclearReason: null,
+          sourceText: '',
+        };
+
+        if (!text) {
+          spellingFailureNotice =
+            'No letters heard — tap Spell the Name, type manually, or mark Unidentified.';
+          setSpeechError(spellingFailureNotice);
+        } else {
+          const parsedSpelling = parseSpelledNameTranscript(text);
+          const nextTouched = new Set<PatientDraftFieldKey>(basePatientDraft.touchedFields);
+          if (parsedSpelling.isClear && parsedSpelling.spelledText) {
+            nextTouched.add('fullName');
+            nextTouched.add('identificationStatus');
+          }
+
+          const nextPatientDraft: DraftPatientDetailsState = {
+            ...basePatientDraft,
+            active: true,
+            fullName:
+              parsedSpelling.isClear && parsedSpelling.spelledText
+                ? parsedSpelling.spelledText
+                : basePatientDraft.fullName,
+            identificationStatus:
+              parsedSpelling.isClear && parsedSpelling.spelledText
+                ? 'Identified'
+                : basePatientDraft.identificationStatus,
+            touchedFields: Array.from(nextTouched),
+            nameVerified: parsedSpelling.isClear,
+            nameWasSpelled: parsedSpelling.isClear && parsedSpelling.letters.length > 0,
+            nameLetters: parsedSpelling.letters,
+            spellingUnclear: !parsedSpelling.isClear,
+            nameCorrected: false,
+            nameUncertain: !parsedSpelling.isClear,
+            nameUncertaintyReason: parsedSpelling.isClear ? null : parsedSpelling.unclearReason,
+            spellingRawTranscript: text,
+            unclearReason: null,
+          };
+
+          setPatientDraft(nextPatientDraft);
+          if (parsedSpelling.isClear) {
+            setSectionUnclearReason(null);
+            setSpeechError(null);
+          } else {
+            setSpeechError(
+              parsedSpelling.unclearReason ||
+                'Name spelling was unclear — spell again, edit manually, or mark Unidentified.'
+            );
+          }
+
+          extractedSnapshot = {
+            ...buildSnapshotFromLiveRefs(),
+            patientDetails: nextPatientDraft,
+            sectionUnclearReason: null,
+          };
+        }
+      } else if (text) {
+        setInputText(text);
+        if (origin === 'wake' && isCaptureActiveRef.current) {
+          extractedSnapshot = await extractIntoDraft(text);
+        }
+      } else {
+        setSpeechError('No audio detected — check microphone input');
+      }
+    } catch (err) {
+      console.warn('MedASR transcription error:', err);
+      const message =
+        err instanceof Error && err.message
+          ? err.message
+          : "Voice isn't available right now, type your note instead";
+      if (!isCaptureActiveRef.current || message === 'Recording cancelled.') {
+        return;
+      }
+      if (captureIntent === 'spell_name') {
+        spellingFailureNotice = message;
+      }
+      setSpeechError(message);
+    } finally {
+      setIsTranscribing(false);
+    }
+
+    if (!isCaptureActiveRef.current) {
+      return;
+    }
+
+    if (captureIntent === 'spell_name') {
+      if (extractedSnapshot) {
+        await runDraftReadbackAndCommands(extractedSnapshot);
+        return;
+      }
+      if (liveDraftRef.current.extracted !== null) {
+        await speakNoticeAndResumeCommands(
+          spellingFailureNotice ||
+            'Could not capture the spelled name cleanly. Edit manually on screen, mark Unidentified, or say Spell the name again.',
+          spellingFailureNotice ||
+            'Name spelling not captured — edit manually, mark Unidentified, or say Spell the name again.',
+          'patientDetails',
+          null
+        );
+        return;
+      }
+    }
+
+    if (origin === 'wake' && extractedSnapshot) {
+      await runDraftReadbackAndCommands(extractedSnapshot);
+      return;
+    }
+
+    if (liveDraftRef.current.extracted !== null) {
+      await pauseKwsForReadback();
+      return;
+    }
+
+    await resumeKwsAfterRecording();
+  }, [
+    buildSnapshotFromLiveRefs,
+    clearWakeAutoStopTimer,
+    extractIntoDraft,
+    runDraftReadbackAndCommands,
+    speakNoticeAndResumeCommands,
+  ]);
+
+  const finishRecordingRef = useRef<() => Promise<void>>(finishRecordingAndTranscribe);
+  useEffect(() => {
+    finishRecordingRef.current = finishRecordingAndTranscribe;
+  });
+
+  const startVoiceNameSpelling = useCallback(async () => {
+    if (
+      !isCaptureActiveRef.current ||
+      liveDraftRef.current.extracted === null ||
+      liveDraftRef.current.isSealing ||
+      isListeningRef.current ||
+      isStartingMicRef.current ||
+      isTranscribingRef.current
+    ) {
+      return;
+    }
+
+    const current = await inspectMedAsrReadiness();
+    if (current.status !== 'offline_ready') {
+      setSpeechError(
+        'Offline speech engine is not ready — edit the patient name directly on screen or mark Unidentified.'
+      );
+      return;
+    }
+
+    const sessionId = ++readbackSessionRef.current;
+    clearVoiceWorkflowTimers();
+    cancelLocalSpeech();
+    await pauseKwsForReadback();
+    if (sessionId !== readbackSessionRef.current || !isCaptureActiveRef.current) {
+      return;
+    }
+
+    setSpeechError(null);
+    setActiveReadbackField('patientDetails');
+    setActiveReadbackItemId(null);
+    voicePhaseRef.current = 'speaking_readback';
+    setVoicePhase('speaking_readback');
+
+    const isPromptCancelled = () =>
+      sessionId !== readbackSessionRef.current || !isCaptureActiveRef.current;
+
+    const voice = await resolveLocalSpeechVoice(900, isPromptCancelled);
+    if (isPromptCancelled()) return;
+
+    if (voice) {
+      try {
+        await speakWithLocalVoice({
+          text: 'Spell the name clearly, or say A as in Apple.',
+          voice,
+          isCancelled: isPromptCancelled,
+        });
+      } catch {
+        // Proceed with voice spelling even if TTS prompt could not speak
+      }
+      if (isPromptCancelled()) return;
+      await waitBriefly(150);
+      if (isPromptCancelled()) return;
+    }
+
+    voicePhaseRef.current = 'idle';
+    setVoicePhase('idle');
+    recordingOriginRef.current = 'manual';
+    voiceCaptureIntentRef.current = 'spell_name';
+    setIsListeningForSpelling(true);
+    setIsStartingMic(true);
+
+    try {
+      let sharedStream: MediaStream | null = null;
+      if (
+        kwsState.enabled &&
+        (kwsState.status === 'listening' || kwsState.status === 'paused')
+      ) {
+        sharedStream = await pauseKwsForManualRecording();
+      }
+      await startRecording(
+        sharedStream
+          ? { existingRawStream: sharedStream, keepRawStreamOnFinish: true }
+          : undefined
+      );
+      if (!isCaptureActiveRef.current || liveDraftRef.current.extracted === null) {
+        cancelRecording();
+        voiceCaptureIntentRef.current = 'dictation';
+        setIsListeningForSpelling(false);
+        return;
+      }
+      setIsListening(true);
+      attachSilenceAutoStop(() => finishRecordingRef.current(), {
+        noSpeechMs: 6500,
+        pauseHangoverMs: 2000,
+        maxDurationMs: 22000,
+      });
+    } catch (err) {
+      clearWakeAutoStopTimer();
+      cancelRecording();
+      setIsListening(false);
+      setIsListeningForSpelling(false);
+      voiceCaptureIntentRef.current = 'dictation';
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Unable to listen for name spelling — edit the name field on screen instead.';
+      setSpeechError(msg);
+      await pauseKwsForReadback();
+    } finally {
+      setIsStartingMic(false);
+    }
+  }, [
+    attachSilenceAutoStop,
+    clearVoiceWorkflowTimers,
+    clearWakeAutoStopTimer,
+    kwsState.enabled,
+    kwsState.status,
+  ]);
+
+  useEffect(() => {
+    setKwsCommandHandler(async (command) => {
+      if (!isCaptureActiveRef.current || voicePhaseRef.current !== 'listening_commands') {
+        return;
+      }
+
+      clearVoiceWorkflowTimers();
+      setSpeechError(null);
+      readbackSessionRef.current += 1;
+
+      if (command === 'Repeat details') {
+        await runDraftReadbackAndCommands(buildSnapshotFromLiveRefs());
+        return;
+      }
+
+      if (command === 'Cancel entry') {
+        voicePhaseRef.current = 'idle';
+        setVoicePhase('idle');
+        clearUnconfirmedDraft();
+        setSpeechError(null);
+        await resumeKwsAfterRecording();
+        return;
+      }
+
+      if (command === 'Spell name') {
+        await startVoiceNameSpelling();
+        return;
+      }
+
+      if (command === 'Confirm entry') {
+        const live = liveDraftRef.current;
+        const hasUnresolvedQty = live.unassignedQuantities.some((q) => !q.resolved);
+        const missingTreatmentItem = live.draftItems.find((i) => !i.treatment.trim());
+        const unackWarningItem = live.draftItems.find(
+          (i) => i.safetyWarnings.length > 0 && !i.safetyAcknowledged
+        );
+        const pDraft = live.patientDraft;
+
+        // Enforce exact button validation and never set medication safety acknowledgement from voice.
+        if (hasUnresolvedQty) {
+          await speakNoticeAndResumeCommands(
+            'Unassigned quantity requires manual review on screen. Resolve it on screen, then say Confirm entry again, or say Cancel entry.',
+            'Resolve the unassigned quantity alert on screen first, then say Confirm entry again or use the buttons below.',
+            'unassignedQuantities',
+            null
+          );
+          return;
+        }
+
+        if ((live.draftItems.length === 0 && !pDraft?.active) || missingTreatmentItem) {
+          await speakNoticeAndResumeCommands(
+            'Medication or procedure name is required for every item. Complete it on screen, then say Confirm entry again, or say Cancel entry.',
+            'Medication or procedure name is required for every item — complete it on screen, then say Confirm entry again or use the buttons below.',
+            'treatment',
+            missingTreatmentItem?.id ?? null
+          );
+          return;
+        }
+
+        if (unackWarningItem) {
+          await speakNoticeAndResumeCommands(
+            'On-screen safety acknowledgement is required. Check all safety boxes on screen, then say Confirm entry again, or say Cancel entry.',
+            'Check all safety acknowledgement boxes on screen, then say Confirm entry again or confirm on screen.',
+            'safetyWarnings',
+            unackWarningItem.id
+          );
+          return;
+        }
+
+        if (!live.isSealing) {
+          await handleConfirmEntryRef.current({ restoreCommandListeningOnError: true });
+        }
+      }
+    });
+
+    setKwsCommandUnrecognizedHandler(() => {
+      if (!isCaptureActiveRef.current || voicePhaseRef.current !== 'listening_commands') {
+        return;
+      }
+      if (unrecognizedCmdTimerRef.current !== null) {
+        clearTimeout(unrecognizedCmdTimerRef.current);
+      }
+      setSpeechError(
+        'Command not recognized — say "Confirm entry", "Cancel entry", or "Repeat details".'
+      );
+      unrecognizedCmdTimerRef.current = setTimeout(() => {
+        unrecognizedCmdTimerRef.current = null;
+        if (isCaptureActiveRef.current && voicePhaseRef.current === 'listening_commands') {
+          setSpeechError((prev) =>
+            prev?.startsWith('Command not recognized') ? null : prev
+          );
+        }
+      }, 3500);
+    });
+
+    return () => {
+      setKwsCommandHandler(null);
+      setKwsCommandUnrecognizedHandler(null);
+    };
+  }, [
+    buildSnapshotFromLiveRefs,
+    clearUnconfirmedDraft,
+    clearVoiceWorkflowTimers,
+    runDraftReadbackAndCommands,
+    speakNoticeAndResumeCommands,
+    startVoiceNameSpelling,
+  ]);
+
+  useEffect(() => {
+    setKwsWakeHandler(async ({ sharedStream, consumeLeadInSamples, onRecorderStarted }) => {
+      if (
+        !isCaptureActiveRef.current ||
+        isListeningRef.current ||
+        isStartingMicRef.current ||
+        isTranscribingRef.current ||
+        voicePhaseRef.current !== 'idle' ||
+        liveDraftRef.current.extracted !== null
+      ) {
+        if (isCaptureActiveRef.current && voicePhaseRef.current === 'idle') {
+          if (liveDraftRef.current.extracted !== null) {
+            await pauseKwsForReadback();
+          } else {
+            await resumeKwsAfterRecording();
+          }
+        }
+        return;
+      }
+
+      const currentMedAsr = await inspectMedAsrReadiness();
+      if (
+        currentMedAsr.status !== 'offline_ready' &&
+        typeof navigator !== 'undefined' &&
+        !navigator.onLine
+      ) {
+        setSpeechError(
+          'Offline — connect once to download MedASR (~158 MB), or type your note instead.'
+        );
+        await resumeKwsAfterRecording();
+        return;
+      }
+
+      recordingOriginRef.current = 'wake';
+      setSpeechError(null);
+      setIsStartingMic(true);
+      try {
+        await startRecording({
+          existingRawStream: sharedStream,
+          keepRawStreamOnFinish: true,
+          consumeLeadInSamples,
+          onRecorderStarted,
+        });
+        if (!isCaptureActiveRef.current) {
+          cancelRecording();
+          return;
+        }
+        setIsListening(true);
+        attachSilenceAutoStop(finishRecordingAndTranscribe, {
+          noSpeechMs: 6500,
+          pauseHangoverMs: 2100,
+          maxDurationMs: 30000,
+        });
+      } catch (err) {
+        clearWakeAutoStopTimer();
+        cancelRecording();
+        setIsListening(false);
+        const message =
+          err instanceof Error && err.message
+            ? err.message
+            : "Voice isn't available right now, type your note instead";
+        if (isCaptureActiveRef.current && message !== 'Recording cancelled.') {
+          setSpeechError(message);
+          await resumeKwsAfterRecording();
+        }
+      } finally {
+        setIsStartingMic(false);
+      }
+    });
+
+    return () => {
+      setKwsWakeHandler(null);
+    };
+  }, [attachSilenceAutoStop, clearWakeAutoStopTimer, finishRecordingAndTranscribe]);
+
   const isPreparingSpeech =
     medAsrState.status === 'downloading' || medAsrState.status === 'initializing';
+  const isPreparingKws =
+    kwsState.status === 'downloading' || kwsState.status === 'initializing';
+  const isKwsCachedOrReady =
+    kwsState.status === 'offline_ready' ||
+    kwsState.status === 'listening' ||
+    kwsState.status === 'paused';
+  const isOfflineKwsUnavailable =
+    hasInspectedKws && !isOnline && !isKwsCachedOrReady;
 
+  // Automatically manage KWS standby while Capture is open & visible:
+  // never run wake listening while an unresolved draft is open.
+  useEffect(() => {
+    if (!hasInspectedKws || !isCapturePageActive) {
+      return;
+    }
+
+    if (micPermission === 'denied') {
+      if (kwsState.enabled) {
+        void disableHandsFreeWake();
+      }
+      return;
+    }
+
+    if (extracted !== null) {
+      if (voicePhase === 'idle' && kwsState.enabled && kwsState.keywordMode === 'wake') {
+        if (kwsState.status === 'listening') {
+          void pauseKwsForReadback();
+        } else if (kwsState.status === 'downloading' || kwsState.status === 'initializing') {
+          void disableHandsFreeWake();
+        }
+      }
+      return;
+    }
+
+    if (micPermission !== 'granted') {
+      return;
+    }
+
+    if (
+      isListening ||
+      isStartingMic ||
+      isTranscribing ||
+      isPreparingSpeech ||
+      voicePhase !== 'idle' ||
+      isAutoStartingRef.current ||
+      autoStartBlockedRef.current
+    ) {
+      return;
+    }
+
+    if (isOfflineKwsUnavailable) {
+      return;
+    }
+
+    if (
+      !kwsState.enabled &&
+      (kwsState.status === 'off' ||
+        kwsState.status === 'offline_ready' ||
+        kwsState.status === 'needs_download')
+    ) {
+      isAutoStartingRef.current = true;
+      void enableHandsFreeWake()
+        .catch((err) => {
+          const message = err instanceof Error ? err.message : String(err);
+          const expectedStop =
+            !isCaptureActiveRef.current ||
+            manualInterruptingKwsRef.current ||
+            message === 'Wake listening stopped.';
+          if (!expectedStop) {
+            autoStartBlockedRef.current = true;
+            void refreshMicPermission(
+              false,
+              err instanceof DOMException &&
+                (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError')
+            );
+          }
+        })
+        .finally(() => {
+          isAutoStartingRef.current = false;
+        });
+    }
+  }, [
+    hasInspectedKws,
+    isCapturePageActive,
+    micPermission,
+    extracted,
+    isListening,
+    isStartingMic,
+    isTranscribing,
+    isPreparingSpeech,
+    voicePhase,
+    isOfflineKwsUnavailable,
+    kwsState.enabled,
+    kwsState.status,
+    kwsState.keywordMode,
+    refreshMicPermission,
+  ]);
+
+  const hasOpenDraft = extracted !== null;
   const loadedMb = Math.round(medAsrState.loadedBytes / (1024 * 1024));
   const totalMb = Math.max(1, Math.round(medAsrState.totalBytes / (1024 * 1024)));
+  const kwsLoadedMb = Math.round(kwsState.loadedBytes / (1024 * 1024));
+  const kwsTotalMb = Math.max(1, Math.round(kwsState.totalBytes / (1024 * 1024)));
 
   const speechStatusPillText = isListening
     ? 'Recording'
     : isTranscribing
     ? 'Transcribing...'
+    : voicePhase === 'speaking_readback'
+    ? 'Reading Draft...'
+    : voicePhase === 'listening_commands'
+    ? 'Say Command'
+    : hasOpenDraft
+    ? 'Draft Open'
     : medAsrState.status === 'downloading'
     ? `Downloading ${medAsrState.progress}%`
     : medAsrState.status === 'initializing'
     ? 'Loading Offline Speech...'
+    : kwsState.enabled && kwsState.status === 'listening'
+    ? 'Listening: "Hey Meddy"'
+    : kwsState.status === 'downloading'
+    ? `Downloading Wake ${kwsState.progress}%`
+    : kwsState.status === 'initializing'
+    ? 'Loading Hey Meddy...'
+    : micPermission === 'denied'
+    ? 'Mic Blocked'
     : medAsrState.status === 'offline_ready'
     ? 'Offline Speech Ready'
     : medAsrState.status === 'needs_download'
@@ -339,200 +2096,530 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
 
   const speechStatusPillClass = isListening
     ? 'bg-rose-50 text-rose-700 border-rose-200'
-    : isTranscribing || isPreparingSpeech
+    : isTranscribing ||
+      isPreparingSpeech ||
+      isPreparingKws ||
+      voicePhase === 'speaking_readback'
     ? 'bg-sky-50 text-sky-700 border-sky-200'
-    : medAsrState.status === 'offline_ready'
+    : voicePhase === 'listening_commands' ||
+      (!hasOpenDraft && kwsState.enabled && kwsState.status === 'listening') ||
+      (!hasOpenDraft && medAsrState.status === 'offline_ready')
     ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-    : medAsrState.status === 'needs_download' || medAsrState.status === 'error'
+    : hasOpenDraft ||
+      medAsrState.status === 'needs_download' ||
+      medAsrState.status === 'error' ||
+      micPermission === 'denied'
     ? 'bg-amber-50 text-amber-800 border-amber-200'
     : 'bg-white text-slate-600 border-slate-200/80';
 
   const speechStatusDotClass = isListening
     ? 'bg-rose-500 animate-ping'
-    : isTranscribing || isPreparingSpeech
+    : isTranscribing ||
+      isPreparingSpeech ||
+      isPreparingKws ||
+      voicePhase === 'speaking_readback'
     ? 'bg-sky-500 animate-pulse'
-    : medAsrState.status === 'offline_ready'
+    : voicePhase === 'listening_commands' ||
+      (!hasOpenDraft && kwsState.enabled && kwsState.status === 'listening')
+    ? 'bg-emerald-500 animate-pulse'
+    : !hasOpenDraft && medAsrState.status === 'offline_ready'
     ? 'bg-emerald-500'
-    : medAsrState.status === 'needs_download' || medAsrState.status === 'error'
+    : hasOpenDraft ||
+      medAsrState.status === 'needs_download' ||
+      medAsrState.status === 'error' ||
+      micPermission === 'denied'
     ? 'bg-amber-500'
     : 'bg-slate-400';
 
   const toggleListening = async () => {
     if (isTranscribing || isPreparingSpeech || isStartingMic) return;
 
-    if (!isListening) {
-      setSpeechError(null);
-      try {
-        const current = await inspectMedAsrReadiness();
-        if (current.status !== 'offline_ready') {
-          await prepareMedAsr();
-          return;
-        }
+    // Preserve tap-to-stop for an already active recording.
+    if (isListening) {
+      await finishRecordingAndTranscribe();
+      return;
+    }
 
-        setIsStartingMic(true);
-        await startRecording();
-        setIsListening(true);
-
-        if (!current.modelLoadedInWorker) {
-          void prepareMedAsr().catch((err) => {
-            cancelRecording();
-            setIsListening(false);
-            const msg =
-              err instanceof Error && err.message
-                ? err.message
-                : "Offline speech engine couldn't load — type your note instead";
-            setSpeechError(msg);
-          });
-        }
-      } catch (err) {
-        console.warn('Start microphone error:', err);
-        cancelRecording();
-        setIsListening(false);
-        const message =
-          err instanceof Error && err.message
-            ? err.message
-            : "Voice isn't available right now, type your note instead";
-        setSpeechError(message);
-      } finally {
-        setIsStartingMic(false);
+    // Allow tapping the mic during readback to skip the rest of speech and enter
+    // command listening cleanly without altering the open draft or starting dictation.
+    if (voicePhaseRef.current === 'speaking_readback') {
+      cancelReadbackAndCommandFlow();
+      const commandStarted = await startKwsCommandListening().catch(() => false);
+      if (commandStarted && isCaptureActiveRef.current) {
+        voicePhaseRef.current = 'listening_commands';
+        setVoicePhase('listening_commands');
+        setSpeechError(
+          'Readback paused — say "Confirm entry", "Cancel entry", or "Repeat details", or review on screen.'
+        );
+      } else {
+        await pauseKwsForReadback();
+        setSpeechError(
+          'Readback paused and command listening is unavailable — review, confirm, or cancel the open draft on screen.'
+        );
       }
-    } else {
-      setIsListening(false);
-      setIsTranscribing(true);
-      setSpeechError(null);
+      return;
+    }
 
-      try {
-        const { text, latencyMs, durationSec, model } = await stopAndTranscribe();
-        console.info('[F2R MedASR STT]', {
-          model,
-          latencyMs,
-          durationSec: Number(durationSec.toFixed(2)),
-          hasText: Boolean(text),
+    // Prevent starting a new manual recording while an unresolved draft is open.
+    if (hasOpenDraft || liveDraftRef.current.extracted !== null) {
+      setSpeechError(
+        voicePhaseRef.current === 'listening_commands'
+          ? 'Draft open — say "Confirm entry", "Cancel entry", or "Repeat details", or confirm/cancel on screen before recording again.'
+          : 'Confirm or cancel the open draft before starting another recording.'
+      );
+      return;
+    }
+
+    if (voicePhaseRef.current !== 'idle') {
+      cancelReadbackAndCommandFlow();
+    }
+
+    recordingOriginRef.current = 'manual';
+    setSpeechError(null);
+    try {
+      const current = await inspectMedAsrReadiness();
+      if (current.status !== 'offline_ready') {
+        await prepareMedAsr();
+        return;
+      }
+
+      setIsStartingMic(true);
+      let sharedStream: MediaStream | null = null;
+      if (
+        kwsState.enabled &&
+        (kwsState.status === 'listening' || kwsState.status === 'paused')
+      ) {
+        sharedStream = await pauseKwsForManualRecording();
+      } else if (isPreparingKws) {
+        manualInterruptingKwsRef.current = true;
+        await disableHandsFreeWake();
+        manualInterruptingKwsRef.current = false;
+      }
+
+      await startRecording(
+        sharedStream
+          ? { existingRawStream: sharedStream, keepRawStreamOnFinish: true }
+          : undefined
+      );
+      setIsListening(true);
+      autoStartBlockedRef.current = false;
+      void refreshMicPermission(true, false);
+
+      if (!current.modelLoadedInWorker) {
+        void prepareMedAsr().catch((err) => {
+          cancelRecording();
+          setIsListening(false);
+          if (isCaptureActiveRef.current) {
+            if (liveDraftRef.current.extracted !== null) {
+              void pauseKwsForReadback();
+            } else {
+              void resumeKwsAfterRecording();
+            }
+          }
+          const msg =
+            err instanceof Error && err.message
+              ? err.message
+              : "Offline speech engine couldn't load — type your note instead";
+          setSpeechError(msg);
         });
-
-        if (text) {
-          setInputText(text);
-        } else {
-          setSpeechError('No audio detected — check microphone input');
-        }
-      } catch (err) {
-        console.warn('MedASR transcription error:', err);
-        const message =
-          err instanceof Error && err.message
-            ? err.message
-            : "Voice isn't available right now, type your note instead";
-        setSpeechError(message);
-      } finally {
-        setIsTranscribing(false);
       }
+    } catch (err) {
+      console.warn('Start microphone error:', err);
+      cancelRecording();
+      setIsListening(false);
+      const isDenied =
+        err instanceof DOMException &&
+        (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError');
+      if (isDenied) {
+        void refreshMicPermission(false, true);
+      }
+      if (isCaptureActiveRef.current && !isDenied) {
+        if (liveDraftRef.current.extracted !== null) {
+          void pauseKwsForReadback();
+        } else {
+          void resumeKwsAfterRecording();
+        }
+      }
+      const message = isDenied
+        ? 'Microphone permission denied — allow microphone access in your browser site settings for voice & "Hey Meddy".'
+        : err instanceof Error && err.message
+        ? err.message
+        : "Voice isn't available right now, type your note instead";
+      setSpeechError(message);
+    } finally {
+      setIsStartingMic(false);
     }
   };
 
   // Process typed or dictated note through In-Browser Edge AI NER
   const handleProcessNote = async (textToProcess?: string) => {
-    const text = (textToProcess !== undefined ? textToProcess : inputText).trim();
+    if (hasOpenDraft || liveDraftRef.current.extracted !== null) {
+      setSpeechError(
+        'Confirm or cancel the open draft before processing another note.'
+      );
+      return;
+    }
+
+    if (isProcessingAI) {
+      return;
+    }
+
+    const rawInput = textToProcess !== undefined ? textToProcess : inputText;
+    const text = stripVerifiedNonSpeechTags(rawInput);
+    if (textToProcess === undefined && text !== rawInput) {
+      setInputText(text);
+    }
     if (!text) return;
 
+    cancelReadbackAndCommandFlow();
+
     if (isListening) {
+      clearWakeAutoStopTimer();
+      recordingOriginRef.current = 'manual';
       cancelRecording();
       setIsListening(false);
     }
 
-    setIsProcessingAI(true);
-    try {
-      const result = await extractMedicationNER(text, new Date());
-      setExtracted(result);
-      setSealedSuccess(null);
-
-      // Populate unified draft fields cleanly (preserving generic + spoken brand & zero-assumption safeguards)
-      setSelectedTreatment(result.drug || result.procedureName || '');
-      setBrandSpoken(result.brandSpoken);
-      setDrugCode(result.drugCode);
-      setSelectedDose(result.dose !== null ? String(result.dose) : '');
-      setSelectedUnit(result.unit);
-      setDoseFromBrand(Boolean(result.doseFromBrand));
-      setSelectedRoute(result.route);
-      setSelectedReason(result.reason);
-      setAdministeredTime(result.administeredAt);
-      setAdditionalDetails(result.additionalDetails || '');
-      setNegatedAlerts(result.negatedAlerts || []);
-      setSafetyAcknowledged(false);
-
-      // Run safety checks scoped to current patient if treatment, dose, and unit are present
-      if (result.drug && result.dose !== null && result.unit) {
-        const records = activePatient?.id
-          ? await getEntriesByPatient(activePatient.id)
-          : await getAllRecords();
-        const check = checkSafety(
-          result.drug,
-          result.dose,
-          result.unit,
-          records,
-          new Date(result.administeredAt)
-        );
-        setSafetyWarnings(check.warnings);
-      } else {
-        setSafetyWarnings([]);
-      }
-    } catch (err) {
-      console.error('Error in edge NER extraction:', err);
-    } finally {
-      setIsProcessingAI(false);
-    }
+    await extractIntoDraft(text);
   };
 
-  // Re-check safety whenever treatment, dose, or unit changes
-  useEffect(() => {
-    const trimmed = selectedTreatment.trim();
-    if (!trimmed || !selectedDose || !selectedUnit) {
-      setSafetyWarnings([]);
+  const handleSelectQuickTemplate = (templateText: string) => {
+    if (hasOpenDraft || liveDraftRef.current.extracted !== null) {
+      setSpeechError(
+        'Confirm or cancel the open draft before selecting another example.'
+      );
       return;
     }
+    if (isProcessingAI) {
+      return;
+    }
+    setInputText(templateText);
+    void handleProcessNote(templateText);
+  };
 
-    const numDose = parseFloat(selectedDose);
-    if (isNaN(numDose) || numDose <= 0) {
-      setSafetyWarnings([]);
-      return;
-    }
+  const draftSafetySignature = JSON.stringify({
+    items: draftItems.map((it) => ({
+      id: it.id,
+      t: it.treatment.trim(),
+      d: it.dose.trim(),
+      u: it.unit,
+      r: it.route,
+      re: it.reason,
+      at: it.administeredTime,
+    })),
+    patientOverlay: patientDraft?.active
+      ? {
+          age: patientDraft.age,
+          ageUnit: patientDraft.ageUnit,
+          weightKg: patientDraft.weightKg,
+          touched: patientDraft.touchedFields,
+        }
+      : null,
+  });
+
+  // Re-check safety across persisted patient records AND sibling items in the open batch draft
+  useEffect(() => {
+    const parsedState = JSON.parse(draftSafetySignature) as {
+      items: Array<{
+        id: string;
+        t: string;
+        d: string;
+        u: MedUnit | null;
+        r: MedRoute | null;
+        re: MedReason | null;
+        at: string;
+      }>;
+      patientOverlay: {
+        age: number | null;
+        ageUnit: 'years' | 'months';
+        weightKg: number | null;
+        touched: PatientDraftFieldKey[];
+      } | null;
+    };
+    const parsedSignature = parsedState.items;
+    if (parsedSignature.length === 0) return;
+
+    const draftOverlay: DraftPatientDetailsState | null = parsedState.patientOverlay
+      ? {
+          active: true,
+          fullName: '',
+          identificationStatus: 'Identified',
+          age: parsedState.patientOverlay.age,
+          ageUnit: parsedState.patientOverlay.ageUnit,
+          weightKg: parsedState.patientOverlay.weightKg,
+          gender: '',
+          chiefComplaint: '',
+          emergencyType: '',
+          knownAllergies: '',
+          consciousnessLevel: 'Unknown',
+          paramedicAssessmentNotes: '',
+          touchedFields: parsedState.patientOverlay.touched,
+          nameVerified: false,
+          nameWasSpelled: false,
+          nameLetters: [],
+          spellingUnclear: false,
+          unclearReason: null,
+          sourceText: '',
+        }
+      : null;
 
     let isMounted = true;
-    const loader = activePatient?.id
-      ? getEntriesByPatient(activePatient.id)
-      : getAllRecords();
-    loader.then((records) => {
+    const hasAnyCandidate = parsedSignature.some((it) => it.t && it.d && it.u);
+    const snapshotForSafety: DraftInterventionItemState[] = parsedSignature.map((it) => ({
+      id: it.id,
+      treatment: it.t,
+      dose: it.d,
+      unit: it.u,
+      doseFromBrand: false,
+      route: it.r,
+      reason: it.re,
+      administeredTime: it.at,
+      additionalDetails: '',
+      negatedAlerts: [],
+      safetyWarnings: [],
+      safetyAcknowledged: false,
+    }));
+
+    const safetyPromise = !hasAnyCandidate
+      ? Promise.resolve(parsedSignature.map(() => [] as string[]))
+      : Promise.all([
+          activePatient?.id ? getEntriesByPatient(activePatient.id) : getAllRecords(),
+          !embeddedUnifiedMode && patientProfile
+            ? Promise.resolve(patientProfile)
+            : activePatient?.id
+            ? getPatientClinicalProfile(activePatient.id, activePatient.encounterId).catch(
+                () => patientProfile
+              )
+            : Promise.resolve(patientProfile),
+        ]).then(([records, latestProfile]) =>
+          resolveBatchItemSafety(
+            snapshotForSafety,
+            records,
+            latestProfile ?? null,
+            draftOverlay
+          )
+        );
+
+    void safetyPromise.then((computedWarnings) => {
       if (!isMounted) return;
-      const adminDate = administeredTime ? new Date(administeredTime) : new Date();
-      const check = checkSafety(trimmed, numDose, selectedUnit, records, adminDate);
-      setSafetyWarnings(check.warnings);
+      const warnById = new Map<string, string[]>(
+        parsedSignature.map((sigItem, idx) => [sigItem.id, computedWarnings[idx] || []])
+      );
+      setDraftItems((prev) => {
+        let changed = false;
+        const next = prev.map((item) => {
+          const nextWarn = warnById.get(item.id) ?? item.safetyWarnings;
+          const prevKey = item.safetyWarnings.join('\n');
+          const nextKey = nextWarn.join('\n');
+          if (prevKey !== nextKey) {
+            changed = true;
+            return {
+              ...item,
+              safetyWarnings: nextWarn,
+              safetyAcknowledged: false,
+            };
+          }
+          return item;
+        });
+        return changed ? next : prev;
+      });
     });
 
     return () => {
       isMounted = false;
     };
-  }, [selectedTreatment, selectedDose, selectedUnit, administeredTime, activePatient?.id]);
+  }, [
+    draftSafetySignature,
+    activePatient?.id,
+    activePatient?.encounterId,
+    embeddedUnifiedMode,
+    patientProfile,
+  ]);
 
-  // CLOSED-LOOP VALIDATION: CONFIRM UNIFIED CLINICAL ENTRY
-  const handleConfirmEntry = async () => {
-    const treatment = selectedTreatment.trim();
-    if (!treatment) return;
+  const handleUpdatePatientDraft = (
+    patch: Partial<DraftPatientDetailsState>,
+    touchField?: PatientDraftFieldKey
+  ) => {
+    if (voicePhaseRef.current === 'speaking_readback') {
+      cancelReadbackAndCommandFlow();
+    }
+    if (touchField) {
+      setSectionUnclearReason(null);
+    }
+    setPatientDraft((prev) => {
+      if (!prev) return prev;
+      const nextTouched = touchField
+        ? Array.from(new Set([...prev.touchedFields, touchField]))
+        : prev.touchedFields;
+      return {
+        ...prev,
+        ...patch,
+        touchedFields: nextTouched,
+        unclearReason: touchField ? null : prev.unclearReason,
+      };
+    });
+  };
 
-    const numDose = parseFloat(selectedDose);
-    const hasNumericDose = !isNaN(numDose) && numDose > 0;
-    const isProcLexicon = PROCEDURE_LEXICON.some(
-      (p) =>
-        p.canonical.toLowerCase() === treatment.toLowerCase() ||
-        p.aliases.some((alias) => treatment.toLowerCase().includes(alias))
+  const handleMarkPatientUnidentified = () => {
+    if (voicePhaseRef.current === 'speaking_readback') {
+      cancelReadbackAndCommandFlow();
+    }
+    setSectionUnclearReason(null);
+    setPatientDraft((prev) => {
+      if (!prev) return prev;
+      const nextTouched = Array.from(
+        new Set<PatientDraftFieldKey>([
+          ...prev.touchedFields,
+          'identificationStatus',
+          'fullName',
+        ])
+      );
+      return {
+        ...prev,
+        fullName: '',
+        identificationStatus: 'Unidentified',
+        nameVerified: false,
+        nameWasSpelled: false,
+        nameLetters: [],
+        spellingUnclear: false,
+        unclearReason: null,
+        touchedFields: nextTouched,
+      };
+    });
+  };
+
+  const handleUpdateDraftItem = (
+    itemId: string,
+    patch: Partial<DraftInterventionItemState>
+  ) => {
+    if (voicePhaseRef.current === 'speaking_readback') {
+      cancelReadbackAndCommandFlow();
+    }
+    if (patch.treatment !== undefined) {
+      setSectionUnclearReason(null);
+    }
+    setDraftItems((prev) =>
+      prev.map((it) => (it.id === itemId ? { ...it, ...patch } : it))
     );
+  };
 
-    const isProc = Boolean(
-      !hasNumericDose && (isProcLexicon || (extracted?.isProcedure && !extracted?.drug))
+  const handleAddDraftItem = () => {
+    if (voicePhaseRef.current === 'speaking_readback') {
+      cancelReadbackAndCommandFlow();
+    }
+    const defaultTime = draftItems[0]?.administeredTime || new Date().toISOString();
+    setDraftItems((prev) => [
+      ...prev,
+      {
+        id: `item-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        treatment: '',
+        dose: '',
+        unit: null,
+        doseFromBrand: false,
+        route: null,
+        reason: null,
+        administeredTime: defaultTime,
+        additionalDetails: '',
+        negatedAlerts: [],
+        safetyWarnings: [],
+        safetyAcknowledged: false,
+        isProcedure: false,
+        procedureName: null,
+      },
+    ]);
+  };
+
+  const handleRemoveDraftItem = (itemId: string) => {
+    if (voicePhaseRef.current === 'speaking_readback') {
+      cancelReadbackAndCommandFlow();
+    }
+    setDraftItems((prev) => (prev.length > 1 ? prev.filter((it) => it.id !== itemId) : prev));
+  };
+
+  const handlePromoteUnassignedQuantity = (unassignedId: string) => {
+    const qty = unassignedQuantities.find((q) => q.id === unassignedId);
+    if (!qty) return;
+    if (voicePhaseRef.current === 'speaking_readback') {
+      cancelReadbackAndCommandFlow();
+    }
+    const defaultTime = draftItems[0]?.administeredTime || new Date().toISOString();
+    setUnassignedQuantities((prev) =>
+      prev.map((q) => (q.id === unassignedId ? { ...q, resolved: true } : q))
     );
+    setDraftItems((prev) => [
+      ...prev,
+      {
+        id: `item-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        treatment: '',
+        dose: String(qty.value),
+        unit: qty.unit,
+        doseFromBrand: false,
+        route: null,
+        reason: null,
+        administeredTime: defaultTime,
+        additionalDetails: '',
+        negatedAlerts: [],
+        safetyWarnings: [],
+        safetyAcknowledged: false,
+        isProcedure: false,
+        procedureName: null,
+      },
+    ]);
+  };
 
-    const finalUnit: MedUnit = hasNumericDose ? (selectedUnit || 'mg') : 'N/A';
-    const finalRoute: MedRoute = selectedRoute?.trim() ? selectedRoute.trim() : 'N/A';
-    const finalDose: number = hasNumericDose ? numDose : isProc ? 1 : 0;
-    const finalReason: MedReason = selectedReason?.trim() || (isProc ? 'cardiac arrest' : 'other medical');
-    const trimmedDetails = additionalDetails.trim();
+  const handleAssignQuantityToItem = (unassignedId: string, itemId: string) => {
+    const qty = unassignedQuantities.find((q) => q.id === unassignedId);
+    if (!qty) return;
+    if (voicePhaseRef.current === 'speaking_readback') {
+      cancelReadbackAndCommandFlow();
+    }
+    setUnassignedQuantities((prev) =>
+      prev.map((q) => (q.id === unassignedId ? { ...q, resolved: true } : q))
+    );
+    setDraftItems((prev) =>
+      prev.map((it) =>
+        it.id === itemId
+          ? {
+              ...it,
+              dose: String(qty.value),
+              unit: qty.unit,
+              doseFromBrand: false,
+            }
+          : it
+      )
+    );
+  };
+
+  const handleDismissUnassignedQuantity = (unassignedId: string) => {
+    if (voicePhaseRef.current === 'speaking_readback') {
+      cancelReadbackAndCommandFlow();
+    }
+    setUnassignedQuantities((prev) =>
+      prev.map((q) => (q.id === unassignedId ? { ...q, resolved: true } : q))
+    );
+  };
+
+  // CLOSED-LOOP VALIDATION: ATOMIC BATCH + PATIENT DETAILS CONFIRMATION
+  const handleConfirmEntry = async (options?: {
+    restoreCommandListeningOnError?: boolean;
+  }): Promise<boolean> => {
+    const hasMedItems = draftItems.length > 0;
+    const hasPatientDraft = Boolean(patientDraft?.active);
+    if (!hasMedItems && !hasPatientDraft) return false;
+    if (unassignedQuantities.some((q) => !q.resolved)) return false;
+    if (hasMedItems && draftItems.some((item) => !item.treatment.trim())) return false;
+    if (draftItems.some((item) => item.safetyWarnings.length > 0 && !item.safetyAcknowledged)) {
+      return false;
+    }
+
+    const shouldRestoreCommandMode =
+      Boolean(options?.restoreCommandListeningOnError) ||
+      voicePhaseRef.current === 'listening_commands';
+
+    if (voicePhaseRef.current !== 'idle') {
+      cancelReadbackAndCommandFlow();
+      await pauseKwsForReadback();
+    }
 
     setIsSealing(true);
     try {
@@ -541,136 +2628,286 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
       }
       const patientId = activePatient.id;
       const encounterId = activePatient.encounterId || patientId;
-      const patientLabel = activePatient.label || patientId;
+      const confirmedDraftName =
+        hasPatientDraft && patientDraft
+          ? patientDraft.identificationStatus === 'Unidentified' ||
+            patientDraft.nameUncertain ||
+            patientDraft.spellingUnclear
+            ? ''
+            : patientDraft.touchedFields.includes('fullName')
+            ? patientDraft.fullName.trim()
+            : ''
+          : '';
+      const patientLabel = confirmedDraftName
+        ? `${confirmedDraftName} (${patientId})`
+        : hasPatientDraft &&
+          patientDraft?.identificationStatus === 'Unidentified' &&
+          patientDraft.touchedFields.includes('identificationStatus')
+        ? patientId === 'PAT-001'
+          ? 'Patient 1'
+          : `Patient ${patientId.replace(/^PAT-0*/, '')}`
+        : activePatient.label || patientId;
       const unitInfo = activePatient.unitInfo || 'MEDIC-04 · ALS Rescue';
 
-      const prevHash = await getNextPreviousHash(patientId);
-      const now = new Date();
-      const timestamp = now.getTime();
-      const hlcTimestamp = nextHLCTimestamp(timestamp);
-      const recordId = `rec-${timestamp}-${Math.random().toString(36).substring(2, 7)}`;
-      const finalAdminAt = administeredTime || now.toISOString();
-      const routeText = finalRoute !== 'N/A' ? ` via ${finalRoute}` : '';
-      const doseText = finalUnit !== 'N/A' ? ` ${finalDose} ${finalUnit}` : '';
-      const noteText =
-        (extracted?.rawText || inputText || '').trim() ||
-        (isProc ? `Performed ${treatment}` : `Administered${doseText} ${treatment}${routeText}`);
+      const latestExisting = await getLatestRecord(patientId);
+      let runningPrevHash = latestExisting
+        ? latestExisting.hash
+        : await getNextPreviousHash(patientId);
+      const expectedPrevHash = runningPrevHash;
+      const baseNowMs = Math.max(Date.now(), (latestExisting?.timestamp ?? 0) + 1);
+      const capturedIso = extracted?.capturedAt || new Date(baseNowMs).toISOString();
+      const captureGroupId = `grp-${baseNowMs}-${Math.random().toString(36).slice(2, 8)}`;
 
-      const eventId = await computeDeterministicEventId({
-        hlcTimestamp,
-        patientId,
-        intervention: treatment,
-        dose: finalDose,
-        unit: finalUnit,
-        route: finalRoute,
-        reason: finalReason,
-        administeredAt: finalAdminAt,
-        rawText: noteText,
-      });
+      const batchRecords: ConfirmedRecord[] = [];
+      for (let i = 0; i < draftItems.length; i += 1) {
+        const item = draftItems[i];
+        const treatment = item.treatment.trim();
+        const numDose = parseFloat(item.dose);
+        const hasNumericDose = !isNaN(numDose) && numDose > 0;
+        const isProcLexicon = PROCEDURE_LEXICON.some(
+          (p) =>
+            p.canonical.toLowerCase() === treatment.toLowerCase() ||
+            p.aliases.some((alias) => treatment.toLowerCase().includes(alias))
+        );
 
-      const baseRecord = {
-        id: recordId,
-        eventId,
-        hlcTimestamp,
-        patientId,
-        encounterId,
-        patientLabel,
-        unitInfo,
-        intervention: treatment,
-        drug: treatment,
-        brandSpoken,
-        drugCode,
-        dose: finalDose,
-        unit: finalUnit,
-        route: finalRoute,
-        reason: finalReason,
-        isProcedure: isProc,
-        procedureName: isProc ? treatment : null,
-        additionalDetails: trimmedDetails || undefined,
-        administeredAt: finalAdminAt,
-        capturedAt: extracted ? extracted.capturedAt : now.toISOString(),
-        rawText: noteText,
-        previousHash: prevHash,
-      };
+        const isProc = Boolean(!hasNumericDose && (isProcLexicon || item.isProcedure));
+        const finalUnit: MedUnit = hasNumericDose ? (item.unit || 'mg') : 'N/A';
+        const finalRoute: MedRoute = item.route?.trim() ? item.route.trim() : 'N/A';
+        const finalDose: number = hasNumericDose ? numDose : isProc ? 1 : 0;
+        const finalReason: MedReason =
+          item.reason?.trim() || (isProc ? 'cardiac arrest' : 'other medical');
+        const trimmedDetails = item.additionalDetails.trim();
 
-      const hash = await calculateRecordHash(baseRecord);
+        const timestamp = baseNowMs + i;
+        const hlcTimestamp = nextHLCTimestamp(timestamp);
+        const recordId = `rec-${timestamp}-${i}-${Math.random().toString(36).substring(2, 6)}`;
+        const finalAdminAt = item.administeredTime || new Date(timestamp).toISOString();
+        const routeText = finalRoute !== 'N/A' ? ` via ${finalRoute}` : '';
+        const doseText = finalUnit !== 'N/A' ? ` ${finalDose} ${finalUnit}` : '';
+        const noteText =
+          (extracted?.rawText || inputText || '').trim() ||
+          (isProc
+            ? `Performed ${treatment}`
+            : `Administered${doseText} ${treatment}${routeText}`);
 
-      // Generate HL7 FHIR R4 MedicationAdministration or Procedure with HLC + eventId
-      const fhirResource = buildFHIRMedicationAdministration({
-        ...baseRecord,
-        hash,
-        timestamp,
-        safetyWarnings,
-        safetyAcknowledged,
-        syncStatus: 'PENDING',
-        edReconciled: false,
-        isReconciled: false,
-      });
+        const eventId = await computeDeterministicEventId({
+          hlcTimestamp,
+          patientId,
+          intervention: treatment,
+          dose: finalDose,
+          unit: finalUnit,
+          route: finalRoute,
+          reason: finalReason,
+          administeredAt: finalAdminAt,
+          rawText: noteText,
+        });
 
-      const sealedRecord: ConfirmedRecord = {
-        ...baseRecord,
-        hash,
-        timestamp,
-        safetyWarnings,
-        safetyAcknowledged,
-        fhirResource,
-        extractionSource:
-          extracted?.engine === 'onnx'
-            ? 'ai-ner'
-            : extracted
-            ? 'fallback-parser'
-            : 'manual',
-        verifiedByParamedic: true,
-        verifiedAt: now.toISOString(),
-        syncStatus: 'PENDING',
-        edReconciled: false,
-        isReconciled: false,
-      };
+        const baseRecord = {
+          id: recordId,
+          captureGroupId,
+          eventId,
+          hlcTimestamp,
+          patientId,
+          encounterId,
+          patientLabel,
+          unitInfo,
+          intervention: treatment,
+          drug: treatment,
+          brandSpoken: item.brandSpoken,
+          drugCode: item.drugCode,
+          dose: finalDose,
+          unit: finalUnit,
+          route: finalRoute,
+          reason: finalReason,
+          isProcedure: isProc,
+          procedureName: isProc ? treatment : null,
+          additionalDetails: trimmedDetails || undefined,
+          administeredAt: finalAdminAt,
+          capturedAt: capturedIso,
+          rawText: noteText,
+          previousHash: runningPrevHash,
+        };
 
-      if (!embeddedUnifiedMode) {
-        if (patientProfile) {
-          await savePatientClinicalProfile(patientProfile);
-        }
-        await handleLogQuickVitals();
+        const hash = await calculateRecordHash(baseRecord);
+        runningPrevHash = hash;
+
+        const fhirResource = buildFHIRMedicationAdministration({
+          ...baseRecord,
+          hash,
+          timestamp,
+          safetyWarnings: item.safetyWarnings,
+          safetyAcknowledged: item.safetyAcknowledged,
+          syncStatus: 'PENDING',
+          edReconciled: false,
+          isReconciled: false,
+        });
+
+        batchRecords.push({
+          ...baseRecord,
+          hash,
+          timestamp,
+          safetyWarnings: item.safetyWarnings,
+          safetyAcknowledged: item.safetyAcknowledged,
+          fhirResource,
+          extractionSource:
+            extracted?.engine === 'onnx'
+              ? 'ai-ner'
+              : extracted
+              ? 'fallback-parser'
+              : 'manual',
+          verifiedByParamedic: true,
+          verifiedAt: new Date(timestamp).toISOString(),
+          syncStatus: 'PENDING',
+          edReconciled: false,
+          isReconciled: false,
+        });
       }
 
-      // Saves to Dexie IndexedDB and triggers real-time broadcast to Hospital ED View
-      const persistedRecord = await saveRecord(sealedRecord, false);
-      await generateUnifiedClinicalHandover(patientId, {
-        submit: true,
-        markVerified: true,
-        broadcast: true,
-      });
-      onRecordSealed(persistedRecord);
+      // Prepare optional profile + pending quick vitals so EVERYTHING commits in one atomic transaction
+      let profileToSave: PatientClinicalProfile | null | undefined = undefined;
+      let addedQuickVitals = false;
+      if (!embeddedUnifiedMode) {
+        const parseNum = (v: string) => {
+          const t = v.trim();
+          if (!t) return null;
+          const n = Number(t);
+          return Number.isFinite(n) ? n : null;
+        };
+        const obs = {
+          bloodPressureSystolic: parseNum(quickBpSys),
+          bloodPressureDiastolic: parseNum(quickBpDia),
+          heartRate: parseNum(quickHr),
+          respiratoryRate: parseNum(quickRr),
+          spo2: parseNum(quickSpo2),
+          temperature: parseNum(quickTemp),
+          temperatureUnit: 'C' as const,
+          gcs: parseNum(quickGcs),
+          bloodGlucose: null,
+          source: 'manual' as const,
+        };
+        const hasVitals = Object.entries(obs).some(
+          ([k, v]) => k !== 'temperatureUnit' && k !== 'source' && v !== null
+        );
+        if (hasVitals) {
+          const baseProfile =
+            patientProfile ||
+            (await getPatientClinicalProfile(patientId, encounterId));
+          const vitTime = new Date(baseNowMs);
+          const vitIso = vitTime.toISOString();
+          const newObs: VitalSignObservation = {
+            ...obs,
+            id: `vit-${baseNowMs}-${Math.random().toString(36).slice(2, 6)}`,
+            recordedAt: vitIso,
+            hlcTimestamp: nextHLCTimestamp(baseNowMs),
+          };
+          profileToSave = {
+            ...baseProfile,
+            vitals: [newObs, ...baseProfile.vitals],
+          };
+          addedQuickVitals = true;
+        } else if (patientProfile) {
+          profileToSave = patientProfile;
+        }
+      }
 
-      // Show verified success card
-      setSealedSuccess(persistedRecord);
-      setExtracted(null);
-      setInputText('');
+      if (hasPatientDraft && patientDraft) {
+        const baseForDraft =
+          profileToSave ||
+          (!embeddedUnifiedMode && patientProfile ? patientProfile : null) ||
+          (await getPatientClinicalProfile(patientId, encounterId));
+        profileToSave = applyPatientDraftToProfile(baseForDraft, patientDraft);
+      }
+
+      const { persistedRecords, handover } = await saveBatchRecordsAndHandover({
+        patientId,
+        records: batchRecords,
+        expectedPreviousHash: hasMedItems ? expectedPrevHash : undefined,
+        profileToSave,
+        handoverOptions: {
+          submit: true,
+          markVerified: true,
+          broadcast: true,
+        },
+      });
+
+      if (addedQuickVitals && profileToSave) {
+        setPatientProfile(profileToSave);
+        setQuickBpSys('');
+        setQuickBpDia('');
+        setQuickHr('');
+        setQuickRr('');
+        setQuickSpo2('');
+        setQuickTemp('');
+        setQuickGcs('');
+      } else if (hasPatientDraft && profileToSave) {
+        setPatientProfile(profileToSave);
+      }
+
+      if (onBatchSealed) {
+        onBatchSealed({
+          captureGroupId,
+          records: persistedRecords,
+          handover,
+        });
+      } else if (persistedRecords.length > 0) {
+        onRecordSealed?.(persistedRecords[persistedRecords.length - 1]);
+      }
+
+      // Clear draft ONLY after full atomic transaction succeeded; then resume wake listening.
+      const savedPatientBullets =
+        hasPatientDraft && patientDraft ? formatSealedPatientSummary(patientDraft) : null;
+      setSealedSuccess(persistedRecords);
+      setSealedPatientSummary(
+        savedPatientBullets && savedPatientBullets.length > 0
+          ? savedPatientBullets
+          : hasPatientDraft
+          ? ['Patient chart details confirmed']
+          : null
+      );
+      clearUnconfirmedDraft();
+      setSpeechError(null);
+      if (isCaptureActiveRef.current) {
+        void resumeKwsAfterRecording();
+      }
+      return true;
     } catch (err) {
-      console.error('Failed to confirm treatment entry:', err);
-      alert('Unable to save treatment entry. Please try again.');
+      console.error('Failed to confirm treatment batch:', err);
+      setSpeechError(
+        'Unable to save entries (no partial batch logged) — review, confirm, or cancel the open draft on screen.'
+      );
+      alert('Unable to save treatment entries. No partial records were saved — please try again.');
+      if (shouldRestoreCommandMode && isCaptureActiveRef.current) {
+        let restored = false;
+        try {
+          restored = await startKwsCommandListening();
+        } catch {
+          restored = false;
+        }
+        if (restored && isCaptureActiveRef.current) {
+          voicePhaseRef.current = 'listening_commands';
+          setVoicePhase('listening_commands');
+        } else {
+          voicePhaseRef.current = 'idle';
+          setVoicePhase('idle');
+          await pauseKwsForReadback();
+        }
+      } else {
+        await pauseKwsForReadback();
+      }
+      return false;
     } finally {
       setIsSealing(false);
     }
   };
 
+  useEffect(() => {
+    handleConfirmEntryRef.current = handleConfirmEntry;
+  });
+
   const handleStartNextRecord = () => {
     setSealedSuccess(null);
-    setExtracted(null);
-    setInputText('');
-    setSelectedTreatment('');
-    setBrandSpoken(undefined);
-    setDrugCode(undefined);
-    setSelectedDose('');
-    setSelectedUnit(null);
-    setDoseFromBrand(false);
-    setSelectedRoute(null);
-    setSelectedReason(null);
-    setAdditionalDetails('');
-    setNegatedAlerts([]);
-    setSafetyWarnings([]);
-    setSafetyAcknowledged(false);
+    setSealedPatientSummary(null);
+    clearUnconfirmedDraft();
   };
 
   return (
@@ -1115,7 +3352,8 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
       )}
 
       {/* CONFIRMATION BANNER */}
-      {sealedSuccess && (
+      {((sealedSuccess && sealedSuccess.length > 0) ||
+        (sealedPatientSummary && sealedPatientSummary.length > 0)) && (
         <div className="clinical-card rounded-3xl overflow-hidden border-emerald-200 bg-gradient-to-br from-emerald-50/90 via-white to-teal-50/70 animate-in fade-in slide-in-from-top-3 duration-300 relative">
           <div className="h-1 w-full bg-gradient-to-r from-emerald-500 via-teal-500 to-cyan-500" />
           <div className="p-4 sm:p-6 flex items-start gap-3.5 sm:gap-4">
@@ -1125,40 +3363,84 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
             <div className="flex-1 min-w-0">
               <div className="flex items-center gap-2 mb-1 flex-wrap">
                 <h3 className="font-display text-base sm:text-lg font-bold text-slate-900">
-                  {sealedSuccess.isProcedure ? 'Clinical Procedure Signed' : 'Medication Signed & Logged'}
+                  {!sealedSuccess || sealedSuccess.length === 0
+                    ? 'Patient Details Saved'
+                    : sealedSuccess.length > 1
+                    ? `${sealedSuccess.length} Interventions Signed & Logged`
+                    : sealedSuccess[0].isProcedure
+                    ? 'Clinical Procedure Signed'
+                    : 'Medication Signed & Logged'}
                 </h3>
                 <span className="bg-emerald-100 text-emerald-900 border border-emerald-200 text-[11px] font-bold px-2.5 py-0.5 rounded-full">
-                  Sent to Receiving ED
+                  {sealedSuccess && sealedSuccess.length > 0
+                    ? 'Sent to Receiving ED'
+                    : 'Chart & Handover Updated'}
                 </span>
               </div>
               <p className="text-slate-600 text-xs sm:text-sm mb-3.5 leading-relaxed">
-                Added to the patient run-sheet and delivered to Emergency Department Trauma Bay 1.
+                {sealedSuccess && sealedSuccess.length > 0
+                  ? 'Added to the patient run-sheet and delivered to Emergency Department Trauma Bay 1.'
+                  : 'Updated the active patient chart and structured handover without creating an empty medication record.'}
               </p>
 
-              <div className="bg-white/95 border border-slate-200/90 rounded-2xl p-3.5 mb-4 text-slate-800 text-xs shadow-sm space-y-1">
-                <div className="font-bold text-slate-900 flex items-center gap-2 flex-wrap">
-                  <span className="inline-flex items-center gap-1 bg-teal-50 text-teal-800 border border-teal-200 px-2 py-0.5 rounded-md font-mono tabular-nums">
-                    <Clock className="w-3 h-3 text-teal-600" />
-                    {formatTimeHHMM(sealedSuccess.administeredAt)}
+              {sealedPatientSummary && sealedPatientSummary.length > 0 && (
+                <div className="bg-sky-50/90 border border-sky-200 rounded-2xl p-3 mb-3 text-xs text-sky-950 flex flex-wrap gap-2">
+                  <span className="font-bold uppercase tracking-wider text-[10px] text-sky-800 mr-1">
+                    Patient Chart Updated:
                   </span>
-                  <span className="font-display text-sm">
-                    {sealedSuccess.isProcedure
-                      ? `Procedure: ${formatInterventionDisplay(sealedSuccess)}`
-                      : `${formatInterventionDisplay(sealedSuccess)}${sealedSuccess.unit !== 'N/A' ? ` ${sealedSuccess.dose} ${sealedSuccess.unit}` : ''}${sealedSuccess.route !== 'N/A' ? ` · ${sealedSuccess.route}` : ''}`}
-                  </span>
+                  {sealedPatientSummary.map((line, i) => (
+                    <span
+                      key={i}
+                      className="px-2 py-0.5 rounded-md bg-white border border-sky-200 font-semibold"
+                    >
+                      {line}
+                    </span>
+                  ))}
                 </div>
-                <div className="text-slate-600 text-xs pt-0.5 space-y-0.5">
-                  <div>
-                    Indication: <strong className="text-slate-900 capitalize">{sealedSuccess.reason}</strong>
-                  </div>
-                  {sealedSuccess.additionalDetails && (
-                    <div>
-                      Other Details:{' '}
-                      <span className="text-slate-800 font-medium">{sealedSuccess.additionalDetails}</span>
+              )}
+
+              {sealedSuccess && sealedSuccess.length > 0 && (
+                <div className="bg-white/95 border border-slate-200/90 rounded-2xl p-3.5 mb-4 text-slate-800 text-xs shadow-sm space-y-2.5">
+                  {sealedSuccess.map((sealedItem) => (
+                  <div
+                    key={sealedItem.id}
+                    className={
+                      sealedSuccess.length > 1
+                        ? 'pb-2 border-b last:pb-0 last:border-b-0 border-slate-100 space-y-1'
+                        : 'space-y-1'
+                    }
+                  >
+                    <div className="font-bold text-slate-900 flex items-center gap-2 flex-wrap">
+                      <span className="inline-flex items-center gap-1 bg-teal-50 text-teal-800 border border-teal-200 px-2 py-0.5 rounded-md font-mono tabular-nums">
+                        <Clock className="w-3 h-3 text-teal-600" />
+                        {formatTimeHHMM(sealedItem.administeredAt)}
+                      </span>
+                      <span className="font-display text-sm">
+                        {sealedItem.isProcedure
+                          ? `Procedure: ${formatInterventionDisplay(sealedItem)}`
+                          : `${formatInterventionDisplay(sealedItem)}${sealedItem.unit !== 'N/A' ? ` ${sealedItem.dose} ${sealedItem.unit}` : ''}${sealedItem.route !== 'N/A' ? ` · ${sealedItem.route}` : ''}`}
+                      </span>
                     </div>
-                  )}
+                    <div className="text-slate-600 text-xs pt-0.5 space-y-0.5">
+                      <div>
+                        Indication:{' '}
+                        <strong className="text-slate-900 capitalize">
+                          {sealedItem.reason}
+                        </strong>
+                      </div>
+                      {sealedItem.additionalDetails && (
+                        <div>
+                          Other Details:{' '}
+                          <span className="text-slate-800 font-medium">
+                            {sealedItem.additionalDetails}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                ))}
                 </div>
-              </div>
+              )}
 
               <div className="flex flex-col sm:flex-row flex-wrap items-stretch sm:items-center gap-2">
                 <button
@@ -1238,15 +3520,21 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
               {/* Compact Orbital Voice Capture Pad */}
               <div
                 className={`${
-                  extracted ? 'sm:w-44 lg:w-full lg:flex-row lg:justify-between' : 'md:w-44 md:flex-col md:justify-center'
-                } flex flex-row items-center justify-between gap-3 py-3 px-4 rounded-2xl border transition-all duration-300 flex-shrink-0 ${
+                  extracted
+                    ? 'sm:w-52 lg:w-full lg:flex-row lg:justify-between'
+                    : 'md:w-52 md:flex-col md:justify-center'
+                } w-full max-w-full min-w-0 box-border overflow-hidden flex flex-row items-center justify-between gap-3 py-3 px-4 rounded-2xl border transition-all duration-300 flex-shrink-0 ${
                   isListening
                     ? 'bg-rose-50/70 border-rose-200 shadow-inner'
                     : 'bg-slate-50/80 border-slate-200/80'
                 }`}
               >
-                <div className={`flex items-center gap-3 ${extracted ? 'sm:flex-col lg:flex-row' : 'md:flex-col'}`}>
-                  <div className="relative flex items-center justify-center">
+                <div
+                  className={`w-full min-w-0 flex items-center justify-center gap-3 ${
+                    extracted ? 'sm:flex-col lg:flex-row lg:justify-start' : 'md:flex-col'
+                  }`}
+                >
+                  <div className="relative flex-shrink-0 flex items-center justify-center">
                     {isListening && (
                       <>
                         <div className="absolute w-24 h-24 rounded-full border border-rose-400/30 animate-ping pointer-events-none" />
@@ -1257,6 +3545,11 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
                       id="mic-button"
                       onClick={toggleListening}
                       disabled={isTranscribing || isPreparingSpeech || isStartingMic}
+                      aria-disabled={
+                        hasOpenDraft &&
+                        !isListening &&
+                        voicePhase !== 'speaking_readback'
+                      }
                       aria-label={
                         isListening
                           ? 'Stop recording voice note'
@@ -1264,12 +3557,18 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
                           ? 'Processing voice note'
                           : isStartingMic
                           ? 'Preparing microphone and noise suppression'
+                          : voicePhase === 'speaking_readback'
+                          ? 'Interrupt draft readback'
+                          : hasOpenDraft
+                          ? 'Confirm or cancel open draft before starting another recording'
                           : medAsrState.status === 'downloading'
                           ? `Downloading offline MedASR model (${medAsrState.progress}%)`
                           : medAsrState.status === 'initializing'
                           ? 'Loading offline MedASR engine'
                           : medAsrState.status === 'offline_ready'
-                          ? 'Start recording voice note (Offline MedASR ready)'
+                          ? !hasOpenDraft && kwsState.enabled && kwsState.status === 'listening'
+                            ? 'Start recording voice note ("Hey Meddy" wake listening active)'
+                            : 'Start recording voice note (Offline MedASR ready)'
                           : 'Download offline MedASR speech model'
                       }
                       className={`relative ${
@@ -1279,6 +3578,12 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
                           ? 'bg-gradient-to-tr from-rose-600 to-red-500 text-white shadow-rose-600/30 ring-4 ring-rose-200/80'
                           : isTranscribing
                           ? 'bg-teal-700 text-white shadow-teal-700/20 opacity-85 cursor-wait'
+                          : voicePhase === 'speaking_readback'
+                          ? 'bg-sky-600 hover:bg-sky-500 text-white shadow-sky-700/30 ring-4 ring-sky-200'
+                          : hasOpenDraft
+                          ? 'bg-slate-400 text-white shadow-slate-500/20 ring-4 ring-amber-200/80 cursor-not-allowed'
+                          : !hasOpenDraft && kwsState.enabled && kwsState.status === 'listening'
+                          ? 'bg-gradient-to-tr from-teal-700 via-teal-600 to-cyan-500 text-white hover:brightness-105 shadow-teal-700/30 ring-4 ring-emerald-400/40'
                           : 'bg-gradient-to-tr from-teal-700 via-teal-600 to-cyan-500 text-white hover:brightness-105 shadow-teal-700/30 ring-4 ring-teal-500/10'
                       }`}
                     >
@@ -1290,27 +3595,85 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
                     </button>
                   </div>
 
-                  <div className={`text-left ${extracted ? 'sm:text-center lg:text-left' : 'md:text-center'} space-y-0.5`}>
-                    <span className="text-xs font-semibold text-slate-700 block leading-snug">
+                  <div
+                    className={`w-full min-w-0 flex-1 text-left ${
+                      extracted ? 'sm:text-center lg:text-left' : 'md:text-center'
+                    } space-y-1`}
+                  >
+                    <span className="text-xs font-semibold text-slate-700 block w-full leading-snug break-words">
                       {isListening ? (
-                        <span className="text-rose-700 font-bold">Listening... Tap to stop</span>
+                        <span className="text-rose-700 font-bold">
+                          {isListeningForSpelling
+                            ? 'Listening for name spelling... Tap to stop'
+                            : 'Listening... Tap to stop'}
+                        </span>
                       ) : isStartingMic ? (
                         <span className="text-sky-700 font-semibold">Starting mic...</span>
                       ) : isTranscribing ? (
                         <span className="text-teal-700 font-semibold">Transcribing offline...</span>
+                      ) : voicePhase === 'speaking_readback' ? (
+                        <span className="text-sky-700 font-semibold">
+                          Reading draft aloud... Tap Mic to interrupt
+                        </span>
+                      ) : voicePhase === 'listening_commands' ? (
+                        <span className="text-emerald-700 font-semibold">
+                          {patientDraft?.active
+                            ? 'Say “Confirm entry”, “Cancel entry”, “Repeat details”, or “Spell the name”'
+                            : 'Say “Confirm entry”, “Cancel entry”, or “Repeat details”'}
+                        </span>
+                      ) : hasOpenDraft ? (
+                        <span className="text-amber-800 font-semibold">
+                          Draft open — review, confirm, or cancel on screen
+                        </span>
                       ) : medAsrState.status === 'downloading' ? (
                         <span className="text-sky-700 font-semibold">
                           Downloading MedASR... {medAsrState.progress}% ({loadedMb}/{totalMb} MB)
                         </span>
-                      ) : medAsrState.status === 'initializing' ? (
+                      ) : isPreparingSpeech ? (
                         <span className="text-sky-700 font-semibold">
                           Loading offline MedASR...
                         </span>
+                      ) : kwsState.status === 'downloading' ? (
+                        <span className="text-sky-700 font-semibold">
+                          Downloading &ldquo;Hey Meddy&rdquo;... {kwsState.progress}% ({kwsLoadedMb}/{kwsTotalMb} MB)
+                          {medAsrState.status === 'offline_ready' ? ' · Tap Mic to speak' : ''}
+                        </span>
+                      ) : kwsState.status === 'initializing' ? (
+                        <span className="text-sky-700 font-semibold">
+                          Starting &ldquo;Hey Meddy&rdquo; wake...
+                          {medAsrState.status === 'offline_ready' ? ' · Tap Mic to speak' : ''}
+                        </span>
+                      ) : kwsState.enabled && kwsState.status === 'listening' ? (
+                        <span className="text-emerald-700 font-semibold">
+                          {medAsrState.status === 'offline_ready'
+                            ? 'Listening for “Hey Meddy” · Tap Mic to record'
+                            : 'Listening for “Hey Meddy” · Tap Mic for MedASR'}
+                        </span>
+                      ) : micPermission === 'denied' ? (
+                        <span className="text-amber-800 font-semibold">
+                          Mic blocked — allow microphone in browser site settings for voice &amp; &ldquo;Hey Meddy&rdquo;
+                        </span>
+                      ) : isOfflineKwsUnavailable ? (
+                        medAsrState.status === 'offline_ready' ? (
+                          'Tap to Speak · Offline Ready (“Hey Meddy” wake unavailable offline)'
+                        ) : (
+                          'Offline · Connect once for MedASR (~158 MB)'
+                        )
                       ) : medAsrState.status === 'offline_ready' ? (
-                        'Tap to Speak · Offline Ready'
+                        micPermission === 'prompt' || micPermission === 'unsupported' ? (
+                          'Tap to Speak · Allow mic in browser for “Hey Meddy”'
+                        ) : kwsState.status === 'error' ? (
+                          'Tap to Speak · “Hey Meddy” wake unavailable'
+                        ) : (
+                          'Tap to Speak · Offline Ready'
+                        )
                       ) : medAsrState.status === 'needs_download' ? (
                         isOnline ? (
-                          'Tap to Download MedASR (~158 MB, once)'
+                          micPermission === 'prompt' || micPermission === 'unsupported' ? (
+                            'Tap to Download MedASR (~158 MB) · Allow mic in browser for “Hey Meddy”'
+                          ) : (
+                            'Tap to Download MedASR (~158 MB, once)'
+                          )
                         ) : (
                           'Offline · Connect once for MedASR (~158 MB)'
                         )
@@ -1320,6 +3683,65 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
                         'Checking Offline Speech...'
                       )}
                     </span>
+                    {(kwsState.activeDeviceLabel || availableMics.length > 0) &&
+                      (() => {
+                        const matchedSelectedMic = availableMics.find(
+                          (m) => m.deviceId === (selectedMicId || 'default')
+                        );
+                        const activeMicLabel =
+                          kwsState.activeDeviceLabel ||
+                          (isListening ? getActiveRecordingDeviceLabel() : null) ||
+                          matchedSelectedMic?.label ||
+                          availableMics[0]?.label ||
+                          'Default';
+                        const selectedMicLabel = selectedMicId
+                          ? availableMics.find((m) => m.deviceId === selectedMicId)?.label || activeMicLabel
+                          : 'System Default Mic';
+                        return (
+                          <div
+                            className={`pt-1 w-full max-w-full min-w-0 flex flex-col gap-1.5 text-[11px] text-slate-600 ${
+                              extracted
+                                ? 'items-start sm:items-center lg:items-start'
+                                : 'items-start md:items-center'
+                            }`}
+                          >
+                            <span
+                              title={`Active microphone: ${activeMicLabel}`}
+                              aria-label={`Active microphone: ${activeMicLabel}`}
+                              className={`block w-full max-w-full min-w-0 box-border px-2 py-0.5 rounded-md bg-white border border-slate-200 font-medium truncate text-left ${
+                                extracted ? 'sm:text-center lg:text-left' : 'md:text-center'
+                              }`}
+                            >
+                              Mic: {activeMicLabel}
+                            </span>
+                            {availableMics.length > 1 && (
+                              <select
+                                id="mic-device-select"
+                                aria-label={`Select microphone input (current: ${selectedMicLabel})`}
+                                title={selectedMicLabel}
+                                value={selectedMicId}
+                                disabled={isListening || isTranscribing}
+                                onChange={(e) => {
+                                  const nextId = e.target.value;
+                                  setSelectedMicId(nextId);
+                                  setPreferredMicDeviceId(nextId);
+                                  if (kwsState.enabled) {
+                                    void switchKwsMicrophoneDevice(nextId);
+                                  }
+                                }}
+                                className="block w-full max-w-full min-w-0 box-border h-7 rounded-md border border-slate-200 bg-white px-2 text-[11px] font-medium text-slate-700 truncate focus:outline-none focus:ring-2 focus:ring-teal-500 disabled:opacity-50"
+                              >
+                                <option value="">System Default Mic</option>
+                                {availableMics.map((m) => (
+                                  <option key={m.deviceId} value={m.deviceId}>
+                                    {m.label}
+                                  </option>
+                                ))}
+                              </select>
+                            )}
+                          </div>
+                        );
+                      })()}
                   </div>
                 </div>
 
@@ -1346,8 +3768,25 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
                     </label>
                     {inputText.length > 0 && (
                       <button
-                        onClick={() => setInputText('')}
-                        className="text-[11px] font-semibold text-slate-500 hover:text-slate-800 bg-slate-100 hover:bg-slate-200/80 px-2.5 py-0.5 rounded-full transition-colors"
+                        type="button"
+                        aria-disabled={hasOpenDraft}
+                        onClick={() => {
+                          if (hasOpenDraft || liveDraftRef.current.extracted !== null) {
+                            setSpeechError(
+                              'Confirm or cancel the open draft before clearing the note.'
+                            );
+                            return;
+                          }
+                          if (voicePhaseRef.current !== 'idle') {
+                            cancelReadbackAndCommandFlow();
+                          }
+                          setInputText('');
+                        }}
+                        className={`text-[11px] font-semibold px-2.5 py-0.5 rounded-full transition-colors ${
+                          hasOpenDraft
+                            ? 'text-slate-400 bg-slate-100 cursor-not-allowed'
+                            : 'text-slate-500 hover:text-slate-800 bg-slate-100 hover:bg-slate-200/80'
+                        }`}
                       >
                         Clear
                       </button>
@@ -1356,27 +3795,41 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
                   <textarea
                     id="scene-note-input"
                     rows={extracted ? 3 : 3}
+                    readOnly={hasOpenDraft}
                     value={inputText}
-                    onChange={(e) => setInputText(e.target.value)}
+                    onChange={(e) => {
+                      if (hasOpenDraft || liveDraftRef.current.extracted !== null) {
+                        return;
+                      }
+                      setInputText(e.target.value);
+                    }}
                     placeholder='Speak or type e.g. "Gave 2 mg midazolam IV push just now for seizure"'
-                    className="w-full text-slate-900 bg-slate-50/75 border border-slate-200 rounded-2xl p-3 sm:p-3.5 text-base sm:text-sm leading-relaxed focus:bg-white focus:outline-none focus:ring-4 focus:ring-teal-500/15 focus:border-teal-500 transition-all placeholder:text-slate-400 font-medium select-text resize-y"
+                    className={`w-full text-slate-900 border border-slate-200 rounded-2xl p-3 sm:p-3.5 text-base sm:text-sm leading-relaxed transition-all placeholder:text-slate-400 font-medium select-text resize-y ${
+                      hasOpenDraft
+                        ? 'bg-slate-100/80 text-slate-600 focus:outline-none cursor-default'
+                        : 'bg-slate-50/75 focus:bg-white focus:outline-none focus:ring-4 focus:ring-teal-500/15 focus:border-teal-500'
+                    }`}
                   />
                 </div>
 
-                {speechError && (
+                {(speechError || (!isOfflineKwsUnavailable && kwsState.lastError)) && (
                   <div className="flex items-center gap-2 p-2.5 rounded-xl bg-amber-50/90 border border-amber-200 border-l-4 border-l-amber-500 text-amber-950 text-xs font-medium">
                     <AlertCircle className="w-4 h-4 text-amber-600 flex-shrink-0" />
-                    <span>{speechError}</span>
+                    <span>{speechError || kwsState.lastError}</span>
                   </div>
                 )}
 
                 <div className="flex items-center justify-end">
                   <button
                     id="btn-process-note"
+                    type="button"
                     onClick={() => handleProcessNote()}
+                    aria-disabled={hasOpenDraft || !inputText.trim() || isProcessingAI}
                     disabled={!inputText.trim() || isProcessingAI}
                     className={`inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl text-sm font-bold transition-all duration-200 w-full sm:w-auto min-h-[42px] ${
-                      inputText.trim() && !isProcessingAI
+                      hasOpenDraft
+                        ? 'bg-slate-100 text-slate-400 border border-slate-200/80 cursor-not-allowed'
+                        : inputText.trim() && !isProcessingAI
                         ? 'bg-gradient-to-r from-teal-600 to-teal-700 hover:from-teal-500 hover:to-teal-600 text-white shadow-md shadow-teal-700/20 active:scale-[0.98]'
                         : 'bg-slate-100 text-slate-400 border border-slate-200/80 cursor-not-allowed'
                     }`}
@@ -1410,11 +3863,14 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
                     <button
                       key={index}
                       id={`example-chip-${index}`}
-                      onClick={() => {
-                        setInputText(ex.text);
-                        handleProcessNote(ex.text);
-                      }}
-                      className="flex-shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-slate-50 hover:bg-teal-50 border border-slate-200/90 hover:border-teal-300 text-xs font-semibold text-slate-700 hover:text-teal-900 transition-all active:scale-95 min-h-[34px]"
+                      type="button"
+                      aria-disabled={hasOpenDraft || isProcessingAI}
+                      onClick={() => handleSelectQuickTemplate(ex.text)}
+                      className={`flex-shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-semibold transition-all min-h-[34px] ${
+                        hasOpenDraft || isProcessingAI
+                          ? 'bg-slate-100 border-slate-200 text-slate-400 cursor-not-allowed'
+                          : 'bg-slate-50 hover:bg-teal-50 border-slate-200/90 hover:border-teal-300 text-slate-700 hover:text-teal-900 active:scale-95'
+                      }`}
                     >
                       <span className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${dotColor}`} />
                       <span>{ex.title}</span>
@@ -1431,39 +3887,30 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
           <div className="lg:col-span-7 min-w-0">
             <DraftClinicalNoteCard
               extracted={extracted}
-              selectedTreatment={selectedTreatment}
-              brandSpoken={brandSpoken}
-              selectedDose={selectedDose}
-              selectedUnit={selectedUnit}
-              doseFromBrand={doseFromBrand}
-              selectedRoute={selectedRoute}
-              selectedReason={selectedReason}
-              administeredTime={administeredTime}
-              additionalDetails={additionalDetails}
-              negatedAlerts={negatedAlerts}
-              safetyWarnings={safetyWarnings}
-              safetyAcknowledged={safetyAcknowledged}
+              items={draftItems}
+              unassignedQuantities={unassignedQuantities}
+              patientDraft={patientDraft}
+              sectionUnclearReason={sectionUnclearReason}
+              isListeningForSpelling={isListeningForSpelling}
+              isVoiceCaptureBusy={
+                isListening || isTranscribing || isPreparingSpeech || isStartingMic
+              }
               isSealing={isSealing}
-              onChangeTreatment={(val) => {
-                setSelectedTreatment(val);
-                if (!val.trim()) {
-                  setBrandSpoken(undefined);
-                  setDrugCode(undefined);
-                }
+              activeReadbackField={activeReadbackField}
+              activeReadbackItemId={activeReadbackItemId}
+              onUpdatePatientDraft={handleUpdatePatientDraft}
+              onMarkPatientUnidentified={handleMarkPatientUnidentified}
+              onStartSpellNameByVoice={() => void startVoiceNameSpelling()}
+              onUpdateItem={handleUpdateDraftItem}
+              onRemoveItem={handleRemoveDraftItem}
+              onAddItem={handleAddDraftItem}
+              onPromoteUnassignedQuantity={handlePromoteUnassignedQuantity}
+              onAssignQuantityToItem={handleAssignQuantityToItem}
+              onDismissUnassignedQuantity={handleDismissUnassignedQuantity}
+              onToggleItemSafetyAcknowledge={(itemId, checked) => {
+                handleUpdateDraftItem(itemId, { safetyAcknowledged: checked });
               }}
-              onSelectDose={(val) => {
-                setSelectedDose(val);
-                setDoseFromBrand(false);
-              }}
-              onSelectUnit={(u) => {
-                setSelectedUnit(u);
-                setDoseFromBrand(false);
-              }}
-              onSelectRoute={setSelectedRoute}
-              onSelectReason={setSelectedReason}
-              onSetAdministeredTime={setAdministeredTime}
-              onChangeAdditionalDetails={setAdditionalDetails}
-              onToggleSafetyAcknowledge={setSafetyAcknowledged}
+              onCancelDraft={handleCancelDraft}
               onConfirmEntry={handleConfirmEntry}
             />
           </div>

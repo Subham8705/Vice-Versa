@@ -23,7 +23,11 @@ import {
   buildFHIRMedicationAdministration,
   buildUnifiedClinicalFHIRBundle,
 } from './fhir';
-import { broadcastClinicalHandover, broadcastConfirmedMedication } from './hospitalFeed';
+import {
+  broadcastClinicalHandover,
+  broadcastConfirmedMedication,
+  broadcastHandoverUpdated,
+} from './hospitalFeed';
 import {
   compareHLC,
   computeDeterministicEventId,
@@ -773,6 +777,399 @@ export async function saveRecord(record: ConfirmedRecord, broadcast = true): Pro
 }
 
 /**
+ * Atomically persists a multi-intervention batch of ConfirmedRecords, optional patient profile
+ * updates, and the updated UnifiedClinicalHandoverRecord within a single Dexie read-write
+ * transaction so either the entire batch saves or nothing is written.
+ */
+export async function saveBatchRecordsAndHandover(params: {
+  patientId: string;
+  records: ConfirmedRecord[];
+  expectedPreviousHash?: string;
+  profileToSave?: PatientClinicalProfile | null;
+  handoverOptions?: { submit?: boolean; markVerified?: boolean; broadcast?: boolean };
+}): Promise<{
+  persistedRecords: ConfirmedRecord[];
+  handover: UnifiedClinicalHandoverRecord;
+}> {
+  const { patientId, records, expectedPreviousHash, profileToSave, handoverOptions } = params;
+  const hasRecords = Boolean(records && records.length > 0);
+  if (!hasRecords && !profileToSave) {
+    throw new Error('Cannot save an empty clinical batch without patient updates.');
+  }
+
+  const db = getDB();
+  const opts = {
+    submit: handoverOptions?.submit ?? true,
+    markVerified: handoverOptions?.markVerified ?? true,
+    broadcast: handoverOptions?.broadcast ?? true,
+  };
+
+  // Pre-compute any missing async eventIds outside IndexedDB transaction boundaries so the
+  // Dexie transaction never drops due to WebCrypto microtask delays.
+  const preparedInput: ConfirmedRecord[] = [];
+  for (const rec of records) {
+    const resolved = await normalizeEntry(rec);
+    preparedInput.push(resolved);
+  }
+
+  const committed = await db.transaction(
+    'rw',
+    [
+      db.shifts,
+      db.patients,
+      db.entries,
+      db.patientClinicalProfiles,
+      db.encounterProfiles,
+      db.handoverRecords,
+      db.appState,
+    ],
+    async () => {
+      const existingRows = await db.entries.where('patientId').equals(patientId).toArray();
+      const sortedExisting = sortRecordsByHLC(existingRows, 'desc');
+      const currentHeadHash = sortedExisting[0]?.hash ?? GENESIS_HASH;
+      if (expectedPreviousHash && currentHeadHash !== expectedPreviousHash) {
+        throw new Error('Run-sheet state changed concurrently before saving; retry batch confirmation.');
+      }
+
+      const persistedRecords: ConfirmedRecord[] = [];
+      for (const prepared of preparedInput) {
+        const existingByEvent = prepared.eventId
+          ? await db.entries.get(prepared.eventId)
+          : undefined;
+        const existingById = existingByEvent
+          ? existingByEvent
+          : await db.entries.where('id').equals(prepared.id).first();
+
+        const merged: ConfirmedRecord = existingById
+          ? {
+              ...existingById,
+              ...prepared,
+              eventId: existingById.eventId || prepared.eventId,
+              hlcTimestamp: existingById.hlcTimestamp || prepared.hlcTimestamp,
+              edReconciled: Boolean(
+                existingById.edReconciled ||
+                  existingById.isReconciled ||
+                  prepared.edReconciled ||
+                  prepared.isReconciled
+              ),
+              isReconciled: Boolean(
+                existingById.edReconciled ||
+                  existingById.isReconciled ||
+                  prepared.edReconciled ||
+                  prepared.isReconciled
+              ),
+              reconciledAt: existingById.reconciledAt || prepared.reconciledAt,
+              syncStatus:
+                existingById.syncStatus === 'SYNCED' || prepared.syncStatus === 'SYNCED'
+                  ? 'SYNCED'
+                  : 'PENDING',
+            }
+          : prepared;
+
+        merged.fhirResource = buildFHIRMedicationAdministration(merged);
+        await db.entries.put(merged);
+        persistedRecords.push(merged);
+      }
+
+      const nowIso = new Date().toISOString();
+      const patient = await db.patients.get(patientId);
+      if (patient) {
+        if (profileToSave) {
+          const displayName = profileToSave.identification.fullName.trim();
+          await db.patients.update(patientId, {
+            label: displayName
+              ? `${displayName} (${patientId})`
+              : patientId === 'PAT-001'
+              ? 'Patient 1'
+              : `Patient ${patientId.replace(/^PAT-0*/, '')}`,
+            unitInfo:
+              profileToSave.paramedicDetails.ambulanceId ||
+              patient.unitInfo ||
+              DEFAULT_UNIT,
+            destination:
+              profileToSave.paramedicDetails.hospitalDestination ||
+              patient.destination ||
+              DEFAULT_DESTINATION,
+            updatedAt: nowIso,
+          });
+        } else {
+          await db.patients.update(patientId, { updatedAt: nowIso });
+        }
+      }
+
+      let profile: PatientClinicalProfile;
+      if (profileToSave) {
+        const sortedVitals = [...profileToSave.vitals].sort((a, b) =>
+          compareHLC(b.hlcTimestamp, a.hlcTimestamp)
+        );
+        profile = {
+          ...profileToSave,
+          shiftId: profileToSave.shiftId || patient?.shiftId,
+          identification: {
+            ...profileToSave.identification,
+            patientId,
+          },
+          vitals: sortedVitals,
+          updatedAt: nowIso,
+          hlcTimestamp: nextHLCTimestamp(),
+        };
+      } else {
+        const storedProfile = await db.patientClinicalProfiles.get(patientId);
+        profile = storedProfile || createDefaultClinicalProfile(
+          patient || {
+            id: patientId,
+            encounterId: persistedRecords[0]?.encounterId || `ENC-${patientId}`,
+            label: persistedRecords[0]?.patientLabel || patientId,
+            unitInfo: persistedRecords[0]?.unitInfo || DEFAULT_UNIT,
+            destination: DEFAULT_DESTINATION,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+            status: 'active',
+          }
+        );
+      }
+
+      if (opts.markVerified || opts.submit) {
+        profile = {
+          ...profile,
+          verifiedByParamedic: true,
+          verifiedAt: profile.verifiedAt || nowIso,
+          paramedicDetails: {
+            ...profile.paramedicDetails,
+            handoverTime: profile.paramedicDetails.handoverTime || (opts.submit ? nowIso : ''),
+          },
+          updatedAt: nowIso,
+          hlcTimestamp: nextHLCTimestamp(),
+        };
+      }
+
+      await db.patientClinicalProfiles.put(profile);
+      if (profile.encounterId) {
+        await db.encounterProfiles.put(profile);
+      }
+
+      const allPatientEntries = await db.entries.where('patientId').equals(patientId).toArray();
+      const verifiedRecords = sortRecordsByHLC(allPatientEntries, 'desc');
+
+      const existingHandovers = await db.handoverRecords
+        .where('patientId')
+        .equals(patientId)
+        .toArray();
+      const latestExisting = existingHandovers.sort((a, b) =>
+        compareHLC(b.hlcTimestamp, a.hlcTimestamp)
+      )[0];
+      const sameEncounterExisting = existingHandovers.find(
+        (h) => h.encounterId === profile.encounterId
+      );
+      const matchingExisting = sameEncounterExisting || latestExisting;
+      const handoverId = matchingExisting
+        ? matchingExisting.handoverId
+        : `HND-${patientId}-${Date.now().toString(36).toUpperCase()}`;
+
+      const hlcTimestamp = nextHLCTimestamp();
+      const allEntriesReconciled =
+        verifiedRecords.length > 0 &&
+        verifiedRecords.every((r) => Boolean(r.edReconciled ?? r.isReconciled));
+      const isAlreadyReconciled = Boolean(
+        matchingExisting?.edReconciled && (verifiedRecords.length === 0 || allEntriesReconciled)
+      );
+
+      const status: UnifiedClinicalHandoverRecord['status'] = matchingExisting?.doctorAcknowledged
+        ? 'ACKNOWLEDGED'
+        : isAlreadyReconciled
+        ? 'RECONCILED'
+        : opts.submit
+        ? 'SUBMITTED'
+        : matchingExisting?.status === 'SUBMITTED'
+        ? 'SUBMITTED'
+        : 'DRAFT';
+
+      const narrativeParts = [
+        profile.clinicalAssessment.paramedicAssessmentNotes.trim(),
+        ...sortRecordsByHLC(verifiedRecords, 'asc').map(
+          (r) =>
+            `[${new Date(r.administeredAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}] ${r.rawText}`
+        ),
+      ].filter(Boolean);
+
+      const fhirBundle = buildUnifiedClinicalFHIRBundle(profile, verifiedRecords, {
+        handoverId,
+        hlcTimestamp,
+        status,
+      });
+
+      const handover: UnifiedClinicalHandoverRecord = {
+        handoverId,
+        patientId,
+        encounterId: profile.encounterId,
+        incidentId: profile.emergency.incidentId || buildIncidentId(patientId),
+        shiftId: profile.shiftId,
+        hlcTimestamp,
+        createdAt: matchingExisting?.createdAt || nowIso,
+        updatedAt: nowIso,
+        submittedAt: opts.submit ? nowIso : matchingExisting?.submittedAt,
+        status,
+        edReconciled: isAlreadyReconciled,
+        reconciledAt: isAlreadyReconciled ? matchingExisting?.reconciledAt : undefined,
+        reconciledBy: isAlreadyReconciled ? matchingExisting?.reconciledBy : undefined,
+        doctorAcknowledged: Boolean(matchingExisting?.doctorAcknowledged),
+        acknowledgedAt: matchingExisting?.acknowledgedAt,
+        acknowledgedBy: matchingExisting?.acknowledgedBy,
+        clinicalProfile: profile,
+        verifiedRecords,
+        provenanceSummary: computeProvenanceSummary(profile, verifiedRecords),
+        paramedicNarrative: narrativeParts.join('\n'),
+        clinicalSummaryText: buildClinicalHandoverSummaryText(profile, verifiedRecords),
+        fhirBundle,
+      };
+
+      await db.handoverRecords.put(handover);
+      return { persistedRecords, handover, profile };
+    }
+  );
+
+  syncDeviceClockFromRecords(committed.persistedRecords);
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent('f2r-patient-profile-updated', {
+        detail: { patientId: committed.profile.patientId, encounterId: committed.profile.encounterId },
+      })
+    );
+  }
+  if (opts.submit && opts.broadcast) {
+    if (committed.persistedRecords.length > 0) {
+      const sortedBatch = sortRecordsByHLC(committed.persistedRecords, 'asc');
+      broadcastClinicalHandover(committed.handover, {
+        batchRecords: sortedBatch,
+        captureGroupId: sortedBatch[0]?.captureGroupId,
+      });
+    } else {
+      broadcastHandoverUpdated(committed.handover);
+    }
+  }
+
+  return {
+    persistedRecords: committed.persistedRecords,
+    handover: committed.handover,
+  };
+}
+
+/**
+ * Reconciles all entries belonging to a single dictation batch (`captureGroupId`)
+ * or fallback single record inside one IndexedDB transaction without prematurely
+ * marking unrelated pending batches for the same patient as reconciled.
+ */
+export async function reconcileRecordGroup(
+  groupRecords: ConfirmedRecord[],
+  reconciledBy: string = 'ED Physician · Trauma Bay 1'
+): Promise<ConfirmedRecord[]> {
+  if (!groupRecords || groupRecords.length === 0) return [];
+  const db = getDB();
+  const nowIso = new Date().toISOString();
+
+  // Pre-normalize outside the Dexie transaction only if any record lacks an eventId.
+  const preparedFallback: ConfirmedRecord[] = [];
+  for (const rec of groupRecords) {
+    preparedFallback.push(rec.eventId ? rec : await normalizeEntry(rec));
+  }
+
+  return db.transaction(
+    'rw',
+    [db.entries, db.patients, db.handoverRecords, db.hospitalRecords],
+    async () => {
+      const groupIds = new Set(
+        preparedFallback.map((r) => r.captureGroupId).filter((v): v is string => Boolean(v))
+      );
+      const targetEventIds = new Set(
+        preparedFallback.map((r) => r.eventId).filter((v): v is string => Boolean(v))
+      );
+      const targetIds = new Set(preparedFallback.map((r) => r.id));
+      const patientIds = Array.from(
+        new Set(preparedFallback.map((r) => r.patientId).filter((v): v is string => Boolean(v)))
+      );
+
+      const candidateRows =
+        patientIds.length === 1
+          ? await db.entries.where('patientId').equals(patientIds[0]).toArray()
+          : await db.entries.toArray();
+
+      const matchedRows = candidateRows.filter(
+        (row) =>
+          (row.captureGroupId && groupIds.has(row.captureGroupId)) ||
+          (row.eventId && targetEventIds.has(row.eventId)) ||
+          targetIds.has(row.id)
+      );
+
+      const updatedByEvent = new Map<string, ConfirmedRecord>();
+      const sourceList = matchedRows.length > 0 ? matchedRows : preparedFallback;
+      for (const rec of sourceList) {
+        const reconciledRec: ConfirmedRecord = {
+          ...rec,
+          edReconciled: true,
+          isReconciled: true,
+          reconciledAt: rec.reconciledAt || nowIso,
+          syncStatus: 'SYNCED',
+        };
+        reconciledRec.fhirResource = buildFHIRMedicationAdministration(reconciledRec);
+        await db.entries.put(reconciledRec);
+        updatedByEvent.set(reconciledRec.eventId || reconciledRec.id, reconciledRec);
+      }
+
+      // Sync updated intervention reconciliation flags onto stored handovers for the patient(s)
+      for (const pid of patientIds) {
+        const allPatEntries = sortRecordsByHLC(
+          await db.entries.where('patientId').equals(pid).toArray(),
+          'desc'
+        );
+        const allEntriesReconciled =
+          allPatEntries.length > 0 &&
+          allPatEntries.every((r) => Boolean(r.edReconciled ?? r.isReconciled));
+
+        if (allEntriesReconciled) {
+          await db.patients.update(pid, { status: 'reconciled', updatedAt: nowIso });
+        }
+
+        const patHandovers = await db.handoverRecords.where('patientId').equals(pid).toArray();
+        for (const h of patHandovers) {
+          const updatedHandover: UnifiedClinicalHandoverRecord = {
+            ...h,
+            verifiedRecords: allPatEntries.length > 0 ? allPatEntries : h.verifiedRecords,
+            edReconciled: allEntriesReconciled ? true : h.edReconciled,
+            status: allEntriesReconciled
+              ? h.doctorAcknowledged
+                ? 'ACKNOWLEDGED'
+                : 'RECONCILED'
+              : h.status,
+            reconciledAt: allEntriesReconciled ? h.reconciledAt || nowIso : h.reconciledAt,
+            reconciledBy: allEntriesReconciled ? h.reconciledBy || reconciledBy : h.reconciledBy,
+            updatedAt: nowIso,
+            hlcTimestamp: nextHLCTimestamp(),
+          };
+          updatedHandover.fhirBundle = buildUnifiedClinicalFHIRBundle(
+            updatedHandover.clinicalProfile,
+            updatedHandover.verifiedRecords,
+            {
+              handoverId: updatedHandover.handoverId,
+              hlcTimestamp: updatedHandover.hlcTimestamp,
+              status: updatedHandover.status,
+            }
+          );
+          await db.handoverRecords.put(updatedHandover);
+          if (allEntriesReconciled || updatedHandover.edReconciled) {
+            await upsertHospitalAcceptedRecord(
+              updatedHandover,
+              updatedHandover.reconciledBy || reconciledBy
+            );
+          }
+        }
+      }
+
+      return Array.from(updatedByEvent.values());
+    }
+  );
+}
+
+/**
  * Persists ED Physician reconciliation (`edReconciled = true`, `syncStatus = 'SYNCED'`) in IndexedDB.
  */
 export async function reconcileEntry(
@@ -1001,6 +1398,14 @@ export async function savePatientClinicalProfile(
       }
     }
   );
+
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent('f2r-patient-profile-updated', {
+        detail: { patientId: updated.patientId, encounterId: updated.encounterId },
+      })
+    );
+  }
 
   return updated;
 }
