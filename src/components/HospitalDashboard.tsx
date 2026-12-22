@@ -78,8 +78,7 @@ import { sortRecordsByHLC } from '../lib/hlc';
 import { EDQRScannerPanel } from './EDQRScannerPanel';
 import { DeviceAuthorizationNotice } from './DeviceAuthorizationNotice';
 import { AcousticRxPanel } from './AcousticRxPanel';
-import { AcousticHandoverPanel } from './AcousticHandoverPanel';
-import { LoraTelemetrySimulatorPanel } from './LoraTelemetrySimulatorPanel';
+
 import { receiveAndSyncPacket } from '../codebook/bridge';
 
 interface HandoverExportMenuProps {

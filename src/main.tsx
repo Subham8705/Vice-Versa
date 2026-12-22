@@ -1,4 +1,3 @@
-<<<<<<< HEAD
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Loader2 } from 'lucide-react';
@@ -6,6 +5,7 @@ import './index.css';
 import App from './App.tsx';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { AuthScreen } from './components/AuthScreen';
+import { ensureBrandDbSeeded } from './codebook/brandDb';
 
 const RELOAD_COOLDOWN_KEY = 'f2r_pwa_reload_ts';
 const RELOAD_COOLDOWN_MS = 10000;
@@ -40,6 +40,10 @@ if (typeof window !== 'undefined') {
   }
 }
 
+ensureBrandDbSeeded().catch((err) => {
+  console.error('Failed to seed offline brand index:', err);
+});
+
 function AuthGate() {
   const { isAuthenticated, loading } = useAuth();
 
@@ -58,27 +62,11 @@ function AuthGate() {
 
   return <App />;
 }
-=======
-import { StrictMode } from "react";
-import { createRoot } from "react-dom/client";
-import "./index.css";
-import App from "./App.tsx";
-import { ensureBrandDbSeeded } from "./codebook/brandDb";
->>>>>>> origin/codebook
 
-ensureBrandDbSeeded().catch((err) => {
-  console.error("Failed to seed offline brand index:", err);
-});
-
-createRoot(document.getElementById("root")!).render(
+createRoot(document.getElementById('root')!).render(
   <StrictMode>
-<<<<<<< HEAD
     <AuthProvider>
       <AuthGate />
     </AuthProvider>
   </StrictMode>
-=======
-    <App />
-  </StrictMode>,
->>>>>>> origin/codebook
 );
