@@ -15,6 +15,7 @@ export interface DenoiserCaptureSession {
   denoiserApplied: boolean;
   fallbackReason?: string;
   wasOverloaded: () => boolean;
+  getRmsLevel?: () => number | null;
   dispose: () => Promise<void>;
 }
 
@@ -65,9 +66,90 @@ async function cacheLoadedDeepFilterNetAssets(): Promise<void> {
 }
 
 /**
+ * Attaches a lightweight read-only RMS monitor to a raw fallback stream so
+ * silence auto-stop still functions on devices/headsets where DeepFilterNet3 falls back.
+ */
+export function createFallbackRmsSession(
+  rawStream: MediaStream,
+  fallbackReason?: string
+): DenoiserCaptureSession {
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext })
+      .webkitAudioContext;
+
+  if (!AudioCtx) {
+    return {
+      stream: rawStream,
+      denoiserApplied: false,
+      fallbackReason,
+      wasOverloaded: () => false,
+      dispose: async () => undefined,
+    };
+  }
+
+  let audioCtx: AudioContext | null = null;
+  let sourceNode: MediaStreamAudioSourceNode | null = null;
+  let analyserNode: AnalyserNode | null = null;
+  let analyserBuffer: Float32Array<ArrayBuffer> | null = null;
+
+  try {
+    audioCtx = new AudioCtx();
+    if (audioCtx.state === 'suspended') {
+      void audioCtx.resume().catch(() => undefined);
+    }
+    sourceNode = audioCtx.createMediaStreamSource(rawStream);
+    analyserNode = audioCtx.createAnalyser();
+    analyserNode.fftSize = 512;
+    analyserBuffer = new Float32Array(analyserNode.fftSize);
+    sourceNode.connect(analyserNode);
+  } catch {
+    analyserNode = null;
+    analyserBuffer = null;
+  }
+
+  const getRmsLevel = (): number | null => {
+    if (!analyserNode || !analyserBuffer) return null;
+    analyserNode.getFloatTimeDomainData(analyserBuffer);
+    let sumSq = 0;
+    for (let i = 0; i < analyserBuffer.length; i += 1) {
+      const s = analyserBuffer[i];
+      sumSq += s * s;
+    }
+    return Math.sqrt(sumSq / analyserBuffer.length);
+  };
+
+  let disposed = false;
+  return {
+    stream: rawStream,
+    denoiserApplied: false,
+    fallbackReason,
+    wasOverloaded: () => false,
+    getRmsLevel,
+    dispose: async () => {
+      if (disposed) return;
+      disposed = true;
+      try {
+        analyserNode?.disconnect();
+        sourceNode?.disconnect();
+      } catch {
+        // Ignore disconnect failures
+      }
+      analyserNode = null;
+      analyserBuffer = null;
+      sourceNode = null;
+      if (audioCtx && audioCtx.state !== 'closed') {
+        await audioCtx.close().catch(() => undefined);
+      }
+      audioCtx = null;
+    },
+  };
+}
+
+/**
  * Attaches DeepFilterNet3 AudioWorklet noise suppression between the raw
  * microphone MediaStream and a fresh MediaStreamAudioDestinationNode at 48 kHz.
- * Falls back cleanly to `rawStream` if unsupported or initialization fails.
+ * Falls back cleanly to `rawStream` with a lightweight RMS monitor if unsupported.
  */
 export async function startDenoisedMicCapture(
   rawStream: MediaStream,
@@ -92,6 +174,8 @@ export async function startDenoisedMicCapture(
   let workletHandle: DeepFilterNetAudioWorkletHandle | null = null;
   let sourceNode: MediaStreamAudioSourceNode | null = null;
   let destinationNode: MediaStreamAudioDestinationNode | null = null;
+  let analyserNode: AnalyserNode | null = null;
+  let analyserBuffer: Float32Array<ArrayBuffer> | null = null;
   let overloaded = false;
 
   const cleanupPartial = async () => {
@@ -101,6 +185,14 @@ export async function startDenoisedMicCapture(
       // Ignore dispose failure
     }
     workletHandle = null;
+
+    try {
+      analyserNode?.disconnect();
+    } catch {
+      // Ignore disconnect failure
+    }
+    analyserNode = null;
+    analyserBuffer = null;
 
     try {
       sourceNode?.disconnect();
@@ -144,13 +236,7 @@ export async function startDenoisedMicCapture(
           ? `AudioContext sample rate is ${audioCtx.sampleRate} Hz (DeepFilterNet3 requires 48000 Hz)`
           : 'AudioWorklet or MediaStreamAudioDestinationNode unavailable';
       await cleanupPartial();
-      return {
-        stream: rawStream,
-        denoiserApplied: false,
-        fallbackReason: reason,
-        wasOverloaded: () => false,
-        dispose: async () => undefined,
-      };
+      return createFallbackRmsSession(rawStream, reason);
     }
 
     const { createDeepFilterNetAudioWorklet } = await import(
@@ -195,6 +281,18 @@ export async function startDenoisedMicCapture(
     // Never connect to audioCtx.destination to avoid speaker feedback.
     sourceNode.connect(workletHandle.node).connect(destinationNode);
 
+    if (typeof audioCtx.createAnalyser === 'function') {
+      try {
+        analyserNode = audioCtx.createAnalyser();
+        analyserNode.fftSize = 512;
+        analyserBuffer = new Float32Array(analyserNode.fftSize);
+        workletHandle.node.connect(analyserNode);
+      } catch {
+        analyserNode = null;
+        analyserBuffer = null;
+      }
+    }
+
     const processedTracks = destinationNode.stream.getAudioTracks();
     if (processedTracks.length === 0) {
       throw new Error('DeepFilterNet3 destination produced no audio tracks.');
@@ -209,10 +307,22 @@ export async function startDenoisedMicCapture(
       await cleanupPartial();
     };
 
+    const getRmsLevel = (): number | null => {
+      if (!analyserNode || !analyserBuffer) return null;
+      analyserNode.getFloatTimeDomainData(analyserBuffer);
+      let sumSq = 0;
+      for (let i = 0; i < analyserBuffer.length; i += 1) {
+        const s = analyserBuffer[i];
+        sumSq += s * s;
+      }
+      return Math.sqrt(sumSq / analyserBuffer.length);
+    };
+
     return {
       stream: destinationNode.stream,
       denoiserApplied: true,
       wasOverloaded: () => overloaded,
+      getRmsLevel,
       dispose,
     };
   } catch (err) {
@@ -222,12 +332,6 @@ export async function startDenoisedMicCapture(
     }
     const reason = err instanceof Error ? err.message : String(err);
     console.warn('[F2R Denoiser] Falling back to raw microphone input:', reason);
-    return {
-      stream: rawStream,
-      denoiserApplied: false,
-      fallbackReason: reason,
-      wasOverloaded: () => false,
-      dispose: async () => undefined,
-    };
+    return createFallbackRmsSession(rawStream, reason);
   }
 }

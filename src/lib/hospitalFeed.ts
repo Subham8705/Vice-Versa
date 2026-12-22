@@ -3,8 +3,8 @@ import type {
   AmbulanceTelemetryEvent,
   UnifiedClinicalHandoverRecord,
 } from './types';
-import { buildFHIRMedicationAdministration } from './fhir';
-import { computeDeterministicEventIdSync, nextHLCTimestamp } from './hlc';
+import { buildFHIRBundle, buildFHIRMedicationAdministration } from './fhir';
+import { computeDeterministicEventIdSync, nextHLCTimestamp, sortRecordsByHLC } from './hlc';
 
 const BROADCAST_CHANNEL_NAME = 'f2r_hospital_ed_feed';
 
@@ -27,9 +27,14 @@ if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
 export function broadcastConfirmedMedication(record: ConfirmedRecord): AmbulanceTelemetryEvent {
   const fhirJson = record.fhirResource || buildFHIRMedicationAdministration(record);
   const event: AmbulanceTelemetryEvent = {
-    id: record.eventId || `telemetry-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+    id:
+      record.captureGroupId ||
+      record.eventId ||
+      `telemetry-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+    captureGroupId: record.captureGroupId,
     timestamp: Date.now(),
     record,
+    records: [record],
     fhirJson,
     receivedAt: new Date().toISOString(),
   };
@@ -56,11 +61,62 @@ export function broadcastConfirmedMedication(record: ConfirmedRecord): Ambulance
 }
 
 /**
+ * Broadcasts only a clinical handover update event without emitting an incoming
+ * medication telemetry alert (used for patient-details-only updates).
+ */
+export function broadcastHandoverUpdated(handover: UnifiedClinicalHandoverRecord): void {
+  if (typeof window !== 'undefined') {
+    try {
+      window.dispatchEvent(new CustomEvent('f2r:handover_updated', { detail: handover }));
+    } catch {
+      // ignore
+    }
+
+    if (broadcastChannel) {
+      try {
+        broadcastChannel.postMessage({ type: 'CLINICAL_HANDOVER_UPDATED', handover });
+      } catch (e) {
+        console.warn('Failed to post clinical handover update to BroadcastChannel:', e);
+      }
+    }
+  } else {
+    inProcessHandoverListeners.forEach((fn) => fn(handover));
+  }
+}
+
+/**
  * Broadcasts a complete UnifiedClinicalHandoverRecord from Paramedic View to Hospital ED View.
  */
-export function broadcastClinicalHandover(handover: UnifiedClinicalHandoverRecord): AmbulanceTelemetryEvent {
+export function broadcastClinicalHandover(
+  handover: UnifiedClinicalHandoverRecord,
+  options?: {
+    batchRecords?: ConfirmedRecord[];
+    captureGroupId?: string;
+  }
+): AmbulanceTelemetryEvent {
+  const explicitBatch = options?.batchRecords?.length
+    ? sortRecordsByHLC(options.batchRecords, 'asc')
+    : null;
   const latestRec = handover.verifiedRecords[0];
-  const fallbackRecord: ConfirmedRecord = latestRec || {
+  const resolvedGroupId =
+    options?.captureGroupId ||
+    explicitBatch?.[0]?.captureGroupId ||
+    latestRec?.captureGroupId;
+
+  // Scope alert interventions strictly to the current dictation batch, never all prior patient records.
+  const currentBatchRecords = explicitBatch
+    ? explicitBatch
+    : resolvedGroupId
+    ? sortRecordsByHLC(
+        handover.verifiedRecords.filter((r) => r.captureGroupId === resolvedGroupId),
+        'asc'
+      )
+    : latestRec
+    ? [latestRec]
+    : [];
+
+  const primaryRec = currentBatchRecords[0];
+  const fallbackRecord: ConfirmedRecord = primaryRec || {
     id: `handover-alert-${handover.handoverId}`,
     eventId: handover.handoverId,
     hlcTimestamp: handover.hlcTimestamp,
@@ -100,11 +156,19 @@ export function broadcastClinicalHandover(handover: UnifiedClinicalHandoverRecor
     isReconciled: handover.edReconciled,
   };
 
+  const batchRecordsForEvent =
+    currentBatchRecords.length > 0 ? currentBatchRecords : [fallbackRecord];
+
   const event: AmbulanceTelemetryEvent = {
-    id: handover.handoverId,
+    id: resolvedGroupId || handover.handoverId,
+    captureGroupId: resolvedGroupId,
     timestamp: Date.now(),
     record: fallbackRecord,
-    fhirJson: handover.fhirBundle,
+    records: batchRecordsForEvent,
+    fhirJson:
+      batchRecordsForEvent.length > 1
+        ? buildFHIRBundle(batchRecordsForEvent)
+        : handover.fhirBundle,
     receivedAt: new Date().toISOString(),
     handoverRecord: handover,
   };
@@ -112,7 +176,6 @@ export function broadcastClinicalHandover(handover: UnifiedClinicalHandoverRecor
   if (typeof window !== 'undefined') {
     try {
       window.dispatchEvent(new CustomEvent('f2r:incoming_ambulance', { detail: event }));
-      window.dispatchEvent(new CustomEvent('f2r:handover_updated', { detail: handover }));
     } catch {
       // ignore
     }
@@ -120,15 +183,15 @@ export function broadcastClinicalHandover(handover: UnifiedClinicalHandoverRecor
     if (broadcastChannel) {
       try {
         broadcastChannel.postMessage({ type: 'INCOMING_AMBULANCE_UPDATE', event });
-        broadcastChannel.postMessage({ type: 'CLINICAL_HANDOVER_UPDATED', handover });
       } catch (e) {
         console.warn('Failed to post clinical handover to BroadcastChannel:', e);
       }
     }
   } else {
     inProcessTelemetryListeners.forEach((fn) => fn(event));
-    inProcessHandoverListeners.forEach((fn) => fn(handover));
   }
+
+  broadcastHandoverUpdated(handover);
 
   return event;
 }

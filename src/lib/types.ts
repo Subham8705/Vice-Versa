@@ -31,6 +31,40 @@ export type MedReason =
   | 'other medical'
   | (string & {});
 
+export interface UnassignedQuantity {
+  id: string;
+  rawText: string;
+  value: number;
+  unit: MedUnit;
+  reason: string;
+  resolved?: boolean;
+}
+
+export interface ExtractedInterventionItem {
+  id: string;
+  drug: string | null;
+  brandSpoken?: string;
+  drugCode?: string;
+  dose: number | null;
+  unit: MedUnit | null;
+  doseFromBrand?: boolean;
+  route: MedRoute | null;
+  reason: MedReason | null;
+  administeredAt: string; // ISO 8601
+  timeType: 'just_now' | 'relative' | 'explicit' | 'default_now';
+  isProcedure: boolean;
+  procedureName: string | null;
+  sourceClause: string;
+  extractedFields: {
+    drug: boolean;
+    dose: boolean;
+    unit: boolean;
+    route: boolean;
+    reason: boolean;
+    time: boolean;
+  };
+}
+
 export interface ExtractedRecord {
   drug: string | null;
   brandSpoken?: string;
@@ -48,6 +82,8 @@ export interface ExtractedRecord {
   procedureName?: string | null;
   additionalDetails?: string;
   negatedAlerts?: string[];
+  items?: ExtractedInterventionItem[];
+  unassignedQuantities?: UnassignedQuantity[];
   extractedFields: {
     drug: boolean;
     dose: boolean;
@@ -58,7 +94,19 @@ export interface ExtractedRecord {
   };
 }
 
-export type EntityTag = 'DRUG' | 'DOSE' | 'ROUTE' | 'REASON' | 'TIME' | 'PROCEDURE' | 'O';
+export type EntityTag =
+  | 'DRUG'
+  | 'DOSE'
+  | 'ROUTE'
+  | 'REASON'
+  | 'TIME'
+  | 'PROCEDURE'
+  | 'PATIENT_NAME'
+  | 'PATIENT_AGE'
+  | 'PATIENT_WEIGHT'
+  | 'PATIENT_GENDER'
+  | 'PATIENT_COMPLAINT'
+  | 'O';
 
 export interface NERToken {
   text: string;
@@ -78,6 +126,10 @@ export interface ExtractedNERResult extends ExtractedRecord {
     overall: number;
   };
   tokens: NERToken[];
+  /** Optional display tokens containing balanced [PATIENT INFO] / [TREATMENT INFO] markers. */
+  displayTokens?: NERToken[];
+  /** Normalized section-marked note for UI display while rawText keeps the unmodified ASR transcript. */
+  normalizedNoteText?: string;
   isProcedure: boolean;
   procedureName: string | null;
 }
@@ -112,6 +164,7 @@ export interface PatientIdentification {
   fullName: string;
   age: number | null;
   ageUnit: 'years' | 'months';
+  weightKg?: number | null;
   gender: 'Male' | 'Female' | 'Other' | 'Unknown' | '';
   dateOfBirth: string;
   identificationStatus: 'Identified' | 'Unidentified';
@@ -305,6 +358,7 @@ export interface QRAccessLogEntry {
 
 export interface ConfirmedRecord {
   id: string;
+  captureGroupId?: string;
   eventId?: string;
   hlcTimestamp?: string;
   patientId?: string;
@@ -357,8 +411,10 @@ export type ViewMode = 'paramedic' | 'hospital';
 
 export interface AmbulanceTelemetryEvent {
   id: string;
+  captureGroupId?: string;
   timestamp: number;
   record: ConfirmedRecord;
+  records?: ConfirmedRecord[];
   fhirJson: any;
   receivedAt: string;
   handoverRecord?: UnifiedClinicalHandoverRecord;
