@@ -13,7 +13,11 @@ import {
   Globe,
   Lock,
   KeyRound,
+  FileText,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
+import { HandoverDocumentView } from './HandoverDocumentView';
 import type {
   QRTokenStatus,
   UnifiedClinicalHandoverRecord,
@@ -59,6 +63,8 @@ export const PatientQRModal: React.FC<PatientQRModalProps> = ({
   const [copiedRef, setCopiedRef] = useState(false);
   const [copiedKey, setCopiedKey] = useState(false);
   const [keyFingerprint, setKeyFingerprint] = useState<string>('');
+  const [showDocPreview, setShowDocPreview] = useState(false);
+  const [showTechnicalDetails, setShowTechnicalDetails] = useState(false);
 
   const cleanOrigin = (customOrigin.trim() || 'https://localhost').replace(/\/+$/, '');
   const encryptedWebUrl = `${cleanOrigin}/#/handover/${qrResult.qrEncryptedPayload}`;
@@ -249,158 +255,10 @@ export const PatientQRModal: React.FC<PatientQRModalProps> = ({
           </button>
         </div>
 
-        {/* Body */}
+        {/* Body — Prioritizes Scannable QR Code & Core Clinical Metadata */}
         <div className="p-5 sm:p-6 space-y-4">
-          {/* QR Format Selector & Encryption Metrics */}
-          <div className="bg-black/40 border border-white/[0.1] rounded-2xl p-3 space-y-2.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
-                <Lock className="w-3.5 h-3.5 text-emerald-400" />
-                <span>QR Payload Format</span>
-              </span>
-              <div className="flex flex-wrap rounded-xl bg-[#06090F] p-1 border border-white/[0.1] gap-1">
-                <button
-                  id="btn-qr-mode-encrypted"
-                  type="button"
-                  onClick={() => setQrFormat('encrypted')}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
-                    qrFormat === 'encrypted'
-                      ? 'bg-emerald-400 text-slate-950'
-                      : 'text-slate-300 hover:text-white'
-                  }`}
-                >
-                  <Lock className="w-3.5 h-3.5" />
-                  <span>Encrypted Offline QR (AES-256-GCM)</span>
-                </button>
-                <button
-                  id="btn-qr-mode-web"
-                  type="button"
-                  onClick={() => setQrFormat('web')}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
-                    qrFormat === 'web'
-                      ? 'bg-teal-500 text-slate-950'
-                      : 'text-slate-300 hover:text-white'
-                  }`}
-                >
-                  <Globe className="w-3.5 h-3.5" />
-                  <span>Encrypted Web Link</span>
-                </button>
-                <button
-                  id="btn-qr-mode-text"
-                  type="button"
-                  onClick={() => setQrFormat('text')}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
-                    qrFormat === 'text'
-                      ? 'bg-teal-500 text-slate-950'
-                      : 'text-slate-300 hover:text-white'
-                  }`}
-                >
-                  <Smartphone className="w-3.5 h-3.5" />
-                  <span>Text Card</span>
-                </button>
-              </div>
-            </div>
-
-            {/* Optimization & Size Telemetry */}
-            <div
-              id="qr-payload-size-metrics"
-              className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] bg-white/[0.03] border border-white/[0.06] rounded-xl p-2.5"
-            >
-              <div>
-                <span className="text-slate-400 block">Unoptimized JSON</span>
-                <strong className="font-mono text-slate-200">
-                  {qrResult.payloadMetrics.unoptimizedJsonBytes} B
-                </strong>
-              </div>
-              <div>
-                <span className="text-slate-400 block">Compact + DEFLATE</span>
-                <strong className="font-mono text-teal-300">
-                  {qrResult.payloadMetrics.compressedBytes} B
-                  {qrResult.payloadMetrics.compressionApplied ? ' (pako)' : ' (raw)'}
-                </strong>
-              </div>
-              <div>
-                <span className="text-slate-400 block">AES-256-GCM Final</span>
-                <strong className="font-mono text-emerald-300">
-                  {qrResult.payloadMetrics.encryptedPayloadBytes} B
-                </strong>
-              </div>
-              <div>
-                <span className="text-slate-400 block">Size Reduction</span>
-                <strong className="font-mono text-emerald-300">
-                  -{qrResult.payloadMetrics.savingsVsUnoptimizedPct}%
-                </strong>
-              </div>
-            </div>
-
-            {qrFormat === 'encrypted' ? (
-              <p className="text-[11px] text-emerald-300/90 leading-relaxed">
-                <strong>Encrypted for Emergency Dept Scanner:</strong> Emergency handover data is pruned, lossless-compressed with pako DEFLATE, and encrypted using AES-256-GCM with the provisioned EMS/ED key (never embedded in the QR).
-              </p>
-            ) : qrFormat === 'text' ? (
-              <p className="text-[11px] text-amber-200/90 leading-relaxed">
-                Plaintext summary card for human inspection (excludes lengthy medical history). Use Encrypted Offline QR for clinical ED handover scanning.
-              </p>
-            ) : (
-              <div className="space-y-2">
-                {runningLocalhost && customOrigin.includes('localhost') && (
-                  <div className="text-[11px] text-amber-200 flex items-start gap-1.5">
-                    <AlertTriangle className="w-3.5 h-3.5 text-amber-400 flex-shrink-0 mt-0.5" />
-                    <span>
-                      Phones cannot open <code>localhost</code>. To open over Wi-Fi, run <code>npm run dev -- --host</code> and set your LAN IP below, or use <strong>Encrypted Offline QR</strong>.
-                    </span>
-                  </div>
-                )}
-                <div className="flex items-center gap-2">
-                  <label className="text-[11px] text-slate-400 whitespace-nowrap">App Origin:</label>
-                  <input
-                    type="text"
-                    value={customOrigin}
-                    onChange={(e) => setCustomOrigin(e.target.value)}
-                    placeholder="https://your-app-url or http://192.168.x.x:5173"
-                    className="flex-1 bg-[#06090F] border border-white/[0.14] rounded-lg px-2.5 py-1.5 text-xs font-mono text-slate-100"
-                  />
-                </div>
-              </div>
-            )}
-
-            {/* Direct Copyable Payload Preview & Out-of-Band Key Pairing */}
-            <div className="pt-1.5 border-t border-white/[0.06] space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                <span className="text-slate-400">
-                  Copy into <strong>ED View → Scan Patient QR → Paste Payload</strong> (or upload PNG):
-                </span>
-                {keyFingerprint && (
-                  <button
-                    id="btn-copy-agency-key"
-                    type="button"
-                    onClick={handleCopyAgencyKey}
-                    title="Copy out-of-band AES-256-GCM key to pair another browser or device (never inside QR)"
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.1] text-[11px] font-mono text-teal-200"
-                  >
-                    <KeyRound className="w-3 h-3 text-teal-300" />
-                    <span>
-                      {copiedKey
-                        ? 'Agency Key Copied!'
-                        : `Copy AES Key (${keyFingerprint})`}
-                    </span>
-                  </button>
-                )}
-              </div>
-              <input
-                id="qr-active-payload-preview"
-                type="text"
-                readOnly
-                value={activePayload}
-                onFocus={(e) => e.currentTarget.select()}
-                aria-label="Generated QR payload preview"
-                className="w-full bg-[#06090F] border border-white/[0.12] rounded-lg px-2.5 py-1.5 text-[11px] font-mono text-slate-200 select-all"
-              />
-            </div>
-          </div>
-
           <div className="grid grid-cols-1 md:grid-cols-12 gap-5 items-center">
-            {/* QR Code Box */}
+            {/* Large, Clear, Scannable QR Code */}
             <div className="md:col-span-5 flex flex-col items-center">
               <div
                 className={`bg-white p-3.5 rounded-2xl shadow-lg border-4 transition-opacity ${
@@ -412,15 +270,15 @@ export const PatientQRModal: React.FC<PatientQRModalProps> = ({
                 <img
                   src={renderedDataUrl}
                   alt={`Patient QR Code for ${handover.patientId}`}
-                  className="w-52 h-52 sm:w-56 sm:h-56 object-contain"
+                  className="w-56 h-56 sm:w-64 sm:h-64 object-contain"
                 />
               </div>
               <span className="mt-2 font-mono text-[11px] text-slate-400">
-                Ref ID: {qrResult.tokenRecord.tokenId}
+                QR Ref: {qrResult.tokenRecord.tokenId}
               </span>
             </div>
 
-            {/* Metadata Grid */}
+            {/* Core Clinical Metadata */}
             <div className="md:col-span-7 space-y-2.5 text-xs">
               <div className="grid grid-cols-2 gap-2.5">
                 <div className="bg-white/[0.04] border border-white/[0.08] rounded-xl p-3">
@@ -434,16 +292,16 @@ export const PatientQRModal: React.FC<PatientQRModalProps> = ({
 
                 <div className="bg-white/[0.04] border border-white/[0.08] rounded-xl p-3">
                   <span className="text-[10px] uppercase tracking-wider text-slate-400 block">
-                    Incident ID
+                    Encounter ID
                   </span>
                   <span className="font-mono font-bold text-sm text-teal-300">
-                    {handover.incidentId}
+                    {handover.encounterId}
                   </span>
                 </div>
 
                 <div className="col-span-2 bg-white/[0.04] border border-white/[0.08] rounded-xl p-3">
                   <span className="text-[10px] uppercase tracking-wider text-slate-400 block">
-                    Hospital Name
+                    Hospital
                   </span>
                   <span className="font-semibold text-sm text-slate-100">
                     {qrResult.tokenRecord.hospitalName}
@@ -462,7 +320,7 @@ export const PatientQRModal: React.FC<PatientQRModalProps> = ({
 
                 <div className="bg-white/[0.04] border border-white/[0.08] rounded-xl p-3">
                   <span className="text-[10px] uppercase tracking-wider text-slate-400 block">
-                    QR Validity Status
+                    QR Validity
                   </span>
                   <span
                     id="qr-modal-validity-status"
@@ -474,7 +332,7 @@ export const PatientQRModal: React.FC<PatientQRModalProps> = ({
 
                 <div className="col-span-2 bg-white/[0.04] border border-white/[0.08] rounded-xl p-3 space-y-1">
                   <div className="flex justify-between">
-                    <span className="text-slate-400">Generated Timestamp:</span>
+                    <span className="text-slate-400">Generated Time:</span>
                     <span className="font-mono text-slate-200 tabular-nums">
                       {new Date(qrResult.tokenRecord.createdAt).toLocaleString()}
                     </span>
@@ -491,6 +349,154 @@ export const PatientQRModal: React.FC<PatientQRModalProps> = ({
                 </div>
               </div>
             </div>
+          </div>
+
+          {/* Optional Expandable Technical Details */}
+          <div className="border border-white/[0.1] rounded-xl bg-black/30 overflow-hidden">
+            <button
+              id="btn-toggle-qr-technical-details"
+              type="button"
+              onClick={() => setShowTechnicalDetails((prev) => !prev)}
+              className="w-full px-3.5 py-2.5 flex items-center justify-between text-xs font-semibold text-slate-300 hover:text-white hover:bg-white/[0.04] transition-colors"
+            >
+              <span className="flex items-center gap-1.5">
+                <Lock className="w-3.5 h-3.5 text-emerald-400" />
+                <span>Technical Details (Format, Payload Size &amp; Encryption Key)</span>
+              </span>
+              {showTechnicalDetails ? (
+                <ChevronUp className="w-4 h-4 text-slate-400" />
+              ) : (
+                <ChevronDown className="w-4 h-4 text-slate-400" />
+              )}
+            </button>
+
+            {showTechnicalDetails && (
+              <div className="p-3.5 border-t border-white/[0.08] space-y-3">
+                <div className="flex flex-wrap rounded-xl bg-[#06090F] p-1 border border-white/[0.1] gap-1">
+                  <button
+                    id="btn-qr-mode-encrypted"
+                    type="button"
+                    onClick={() => setQrFormat('encrypted')}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
+                      qrFormat === 'encrypted'
+                        ? 'bg-emerald-400 text-slate-950'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    <Lock className="w-3.5 h-3.5" />
+                    <span>Encrypted Offline QR (AES-256-GCM)</span>
+                  </button>
+                  <button
+                    id="btn-qr-mode-web"
+                    type="button"
+                    onClick={() => setQrFormat('web')}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
+                      qrFormat === 'web'
+                        ? 'bg-teal-500 text-slate-950'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    <Globe className="w-3.5 h-3.5" />
+                    <span>Encrypted Web Link</span>
+                  </button>
+                  <button
+                    id="btn-qr-mode-text"
+                    type="button"
+                    onClick={() => setQrFormat('text')}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
+                      qrFormat === 'text'
+                        ? 'bg-teal-500 text-slate-950'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    <Smartphone className="w-3.5 h-3.5" />
+                    <span>Text Card</span>
+                  </button>
+                </div>
+
+                <div
+                  id="qr-payload-size-metrics"
+                  className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] bg-white/[0.03] border border-white/[0.06] rounded-xl p-2.5"
+                >
+                  <div>
+                    <span className="text-slate-400 block">Unoptimized JSON</span>
+                    <strong className="font-mono text-slate-200">
+                      {qrResult.payloadMetrics.unoptimizedJsonBytes} B
+                    </strong>
+                  </div>
+                  <div>
+                    <span className="text-slate-400 block">Compact + DEFLATE</span>
+                    <strong className="font-mono text-teal-300">
+                      {qrResult.payloadMetrics.compressedBytes} B
+                      {qrResult.payloadMetrics.compressionApplied ? ' (pako)' : ' (raw)'}
+                    </strong>
+                  </div>
+                  <div>
+                    <span className="text-slate-400 block">AES-256-GCM Final</span>
+                    <strong className="font-mono text-emerald-300">
+                      {qrResult.payloadMetrics.encryptedPayloadBytes} B
+                    </strong>
+                  </div>
+                  <div>
+                    <span className="text-slate-400 block">Size Reduction</span>
+                    <strong className="font-mono text-emerald-300">
+                      -{qrResult.payloadMetrics.savingsVsUnoptimizedPct}%
+                    </strong>
+                  </div>
+                </div>
+
+                {qrFormat === 'web' && (
+                  <div className="space-y-2">
+                    {runningLocalhost && customOrigin.includes('localhost') && (
+                      <div className="text-[11px] text-amber-200 flex items-start gap-1.5">
+                        <AlertTriangle className="w-3.5 h-3.5 text-amber-400 flex-shrink-0 mt-0.5" />
+                        <span>
+                          Phones cannot open <code>localhost</code>. Set your LAN IP or hosted URL below.
+                        </span>
+                      </div>
+                    )}
+                    <div className="flex items-center gap-2">
+                      <label className="text-[11px] text-slate-400 whitespace-nowrap">App Origin:</label>
+                      <input
+                        type="text"
+                        value={customOrigin}
+                        onChange={(e) => setCustomOrigin(e.target.value)}
+                        placeholder="https://your-app-url"
+                        className="flex-1 bg-[#06090F] border border-white/[0.14] rounded-lg px-2.5 py-1.5 text-xs font-mono text-slate-100"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <span className="text-slate-400">Encrypted Payload &amp; Out-of-Band Key:</span>
+                    {keyFingerprint && (
+                      <button
+                        id="btn-copy-agency-key"
+                        type="button"
+                        onClick={handleCopyAgencyKey}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.1] text-[11px] font-mono text-teal-200"
+                      >
+                        <KeyRound className="w-3 h-3 text-teal-300" />
+                        <span>
+                          {copiedKey ? 'Agency Key Copied!' : `Copy AES Key (${keyFingerprint})`}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                  <input
+                    id="qr-active-payload-preview"
+                    type="text"
+                    readOnly
+                    value={activePayload}
+                    onFocus={(e) => e.currentTarget.select()}
+                    aria-label="Generated QR payload preview"
+                    className="w-full bg-[#06090F] border border-white/[0.12] rounded-lg px-2.5 py-1.5 text-[11px] font-mono text-slate-200 select-all"
+                  />
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Modal Actions */}
@@ -535,6 +541,15 @@ export const PatientQRModal: React.FC<PatientQRModalProps> = ({
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
+                onClick={() => setShowDocPreview((prev) => !prev)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] border border-white/[0.12] text-xs font-semibold text-slate-100 min-h-[40px]"
+              >
+                <FileText className="w-3.5 h-3.5 text-cyan-300" />
+                <span>{showDocPreview ? 'Hide Form' : 'Handover Form'}</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={handleCopyPayload}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-teal-500/20 hover:bg-teal-500/30 border border-teal-400/40 text-xs font-semibold text-teal-200 min-h-[40px]"
               >
@@ -551,6 +566,16 @@ export const PatientQRModal: React.FC<PatientQRModalProps> = ({
               </button>
             </div>
           </div>
+
+          {showDocPreview && (
+            <div className="pt-2">
+              <HandoverDocumentView
+                handover={handover}
+                tokenId={qrResult.tokenRecord.tokenId}
+                hospitalName={qrResult.tokenRecord.hospitalName}
+              />
+            </div>
+          )}
         </div>
       </div>
     </div>

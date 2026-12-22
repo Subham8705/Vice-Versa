@@ -4,8 +4,14 @@ import {
   acknowledgeHandoverByDoctor,
   getDB,
   getHandoverById,
+  getHospitalRecordById,
 } from './db';
 import { sha256 } from './chain';
+import {
+  aes256GcmDecryptFallback,
+  aes256GcmEncryptFallback,
+  pbkdf2Sha256Fallback,
+} from './aesGcmFallback';
 import { nextHLCTimestamp } from './hlc';
 import { displayOrUnknown, formatTimeHHMM } from './fhir';
 import type {
@@ -184,16 +190,110 @@ const QR_CRYPTO_MAGIC = 0xf2;
 const QR_CRYPTO_VERSION_BITS = 0x04; // schema v2 shifted left by 1
 const QR_FLAG_DEFLATED = 0x01;
 const QR_KEY_STORAGE_KEY = 'f2r_provisioned_aes256_qr_key_v1';
+const AGENCY_KEY_META_STORAGE_KEY = 'f2r_agency_key_meta_v1';
+
+export interface AgencyKeyMetadata {
+  source: 'admin-provisioned' | 'local-ephemeral';
+  keyVersion: number;
+  provisionedAt: string;
+  fingerprint?: string;
+}
 
 let provisionedAesKeyBytes: Uint8Array | null = null;
 let autoProvisionDisabled = false;
+let cachedAgencyKeyMeta: AgencyKeyMetadata | null = null;
 
-function requireWebCryptoSubtle(): SubtleCrypto {
-  const subtle = globalThis.crypto?.subtle;
-  if (!subtle) {
-    throw new Error('Web Crypto AES-256-GCM is unavailable in this runtime.');
+function saveAgencyKeyMetadata(meta: AgencyKeyMetadata): void {
+  cachedAgencyKeyMeta = meta;
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      window.localStorage.setItem(AGENCY_KEY_META_STORAGE_KEY, JSON.stringify(meta));
+    } catch {
+      // ignore storage errors
+    }
   }
-  return subtle;
+}
+
+export function getAgencyKeyMetadata(): AgencyKeyMetadata | null {
+  if (cachedAgencyKeyMeta) return cachedAgencyKeyMeta;
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      const raw = window.localStorage.getItem(AGENCY_KEY_META_STORAGE_KEY);
+      if (raw) {
+        cachedAgencyKeyMeta = JSON.parse(raw) as AgencyKeyMetadata;
+        return cachedAgencyKeyMeta;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export function isAgencyKeyProvisioned(): boolean {
+  if (!hasProvisionedQRKey()) return false;
+  const meta = getAgencyKeyMetadata();
+  return meta?.source === 'admin-provisioned';
+}
+
+async function aesGcmEncryptRaw(
+  keyBytes: Uint8Array,
+  iv: Uint8Array,
+  aad: Uint8Array,
+  plaintext: Uint8Array
+): Promise<Uint8Array> {
+  const subtle = globalThis.crypto?.subtle;
+  if (subtle) {
+    const cryptoKey = await subtle.importKey(
+      'raw',
+      toExactArrayBuffer(keyBytes),
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt']
+    );
+    const encryptedBuf = await subtle.encrypt(
+      {
+        name: 'AES-GCM',
+        iv: toExactArrayBuffer(iv),
+        additionalData: toExactArrayBuffer(aad),
+        tagLength: 128,
+      },
+      cryptoKey,
+      toExactArrayBuffer(plaintext)
+    );
+    return new Uint8Array(encryptedBuf);
+  }
+  return aes256GcmEncryptFallback(keyBytes, iv, aad, plaintext);
+}
+
+async function aesGcmDecryptRaw(
+  keyBytes: Uint8Array,
+  iv: Uint8Array,
+  aad: Uint8Array,
+  ciphertext: Uint8Array
+): Promise<Uint8Array> {
+  const subtle = globalThis.crypto?.subtle;
+  if (subtle) {
+    const cryptoKey = await subtle.importKey(
+      'raw',
+      toExactArrayBuffer(keyBytes),
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['decrypt']
+    );
+    const decryptedBuf = await subtle.decrypt(
+      {
+        name: 'AES-GCM',
+        iv: toExactArrayBuffer(iv),
+        additionalData: toExactArrayBuffer(aad),
+        tagLength: 128,
+      },
+      cryptoKey,
+      toExactArrayBuffer(ciphertext)
+    );
+    return new Uint8Array(decryptedBuf);
+  }
+  return aes256GcmDecryptFallback(keyBytes, iv, aad, ciphertext);
 }
 
 function decodeKeyMaterialInput(keyInput: Uint8Array | string): Uint8Array {
@@ -224,7 +324,10 @@ function decodeKeyMaterialInput(keyInput: Uint8Array | string): Uint8Array {
  * Provisions an out-of-band 256-bit AES-GCM key on this device/runtime.
  * Keys are stored locally in the provisioned keystore and are NEVER embedded in QR codes.
  */
-export function provisionQRHandoverKey(keyInput: Uint8Array | string): { byteLength: number } {
+export function provisionQRHandoverKey(
+  keyInput: Uint8Array | string,
+  options?: { source?: 'admin-provisioned' | 'local-ephemeral'; keyVersion?: number; fingerprint?: string }
+): { byteLength: number } {
   const raw = decodeKeyMaterialInput(keyInput);
   provisionedAesKeyBytes = raw;
   autoProvisionDisabled = false;
@@ -235,6 +338,13 @@ export function provisionQRHandoverKey(keyInput: Uint8Array | string): { byteLen
       // ignore storage quota errors
     }
   }
+  const prevMeta = getAgencyKeyMetadata();
+  saveAgencyKeyMetadata({
+    source: options?.source ?? 'admin-provisioned',
+    keyVersion: options?.keyVersion ?? (prevMeta?.keyVersion ? prevMeta.keyVersion : 1),
+    provisionedAt: new Date().toISOString(),
+    fingerprint: options?.fingerprint,
+  });
   return { byteLength: raw.byteLength };
 }
 
@@ -244,16 +354,18 @@ export function provisionQRHandoverKey(keyInput: Uint8Array | string): { byteLen
 export function generateAndProvisionQRKey(): { rawKeyBase64Url: string } {
   const raw = new Uint8Array(32);
   globalThis.crypto.getRandomValues(raw);
-  provisionQRHandoverKey(raw);
+  provisionQRHandoverKey(raw, { source: 'local-ephemeral' });
   return { rawKeyBase64Url: bytesToBase64Url(raw) };
 }
 
 export function clearProvisionedQRKeys(options?: { disableAutoProvision?: boolean }): void {
   provisionedAesKeyBytes = null;
+  cachedAgencyKeyMeta = null;
   autoProvisionDisabled = Boolean(options?.disableAutoProvision);
   if (typeof window !== 'undefined' && window.localStorage) {
     try {
       window.localStorage.removeItem(QR_KEY_STORAGE_KEY);
+      window.localStorage.removeItem(AGENCY_KEY_META_STORAGE_KEY);
     } catch {
       // ignore
     }
@@ -308,36 +420,43 @@ export async function provisionQRHandoverPassphrase(
       'Agency passphrase must be at least 6 characters.'
     );
   }
-  const subtle = requireWebCryptoSubtle();
-  const baseKey = await subtle.importKey(
-    'raw',
-    toExactArrayBuffer(new TextEncoder().encode(clean)),
-    'PBKDF2',
-    false,
-    ['deriveBits']
-  );
+  const passBytes = new TextEncoder().encode(clean);
   const salt = new TextEncoder().encode('F2R-EMS-ED-PROVISION-V1');
-  const bits = await subtle.deriveBits(
-    {
-      name: 'PBKDF2',
-      salt: toExactArrayBuffer(salt),
-      iterations: 100_000,
-      hash: 'SHA-256',
-    },
-    baseKey,
-    256
-  );
-  const derived = new Uint8Array(bits);
-  provisionQRHandoverKey(derived);
+  let derived: Uint8Array;
+  const subtle = globalThis.crypto?.subtle;
+  if (subtle) {
+    const baseKey = await subtle.importKey(
+      'raw',
+      toExactArrayBuffer(passBytes),
+      'PBKDF2',
+      false,
+      ['deriveBits']
+    );
+    const bits = await subtle.deriveBits(
+      {
+        name: 'PBKDF2',
+        salt: toExactArrayBuffer(salt),
+        iterations: 100_000,
+        hash: 'SHA-256',
+      },
+      baseKey,
+      256
+    );
+    derived = new Uint8Array(bits);
+  } else {
+    derived = pbkdf2Sha256Fallback(passBytes, salt, 100_000, 32);
+  }
   const rawKeyBase64Url = bytesToBase64Url(derived);
   const digest = await sha256(rawKeyBase64Url);
+  const fingerprint = digest.slice(0, 8).toUpperCase();
+  provisionQRHandoverKey(derived, { source: 'admin-provisioned', fingerprint });
   return {
     rawKeyBase64Url,
-    fingerprint: digest.slice(0, 8).toUpperCase(),
+    fingerprint,
   };
 }
 
-function getActiveProvisionedKeyBytes(): Uint8Array {
+export function getActiveProvisionedKeyBytes(): Uint8Array {
   if (hasProvisionedQRKey() && provisionedAesKeyBytes) {
     return provisionedAesKeyBytes;
   }
@@ -350,7 +469,7 @@ function getActiveProvisionedKeyBytes(): Uint8Array {
   // Initialize a paired local device key in localStorage/memory (never embedded inside any QR)
   const raw = new Uint8Array(32);
   globalThis.crypto.getRandomValues(raw);
-  provisionQRHandoverKey(raw);
+  provisionQRHandoverKey(raw, { source: 'local-ephemeral' });
   return raw;
 }
 
@@ -471,12 +590,14 @@ export function buildCompactEmergencyPayload(
   const raw = {
     v: 2,
     pid: handover.patientId,
+    eid: handover.encounterId || p.encounterId,
     iid: handover.incidentId || p.emergency.incidentId,
     id: {
       n: p.identification.fullName,
       a: p.identification.age,
       au: p.identification.age !== null && p.identification.ageUnit === 'months' ? 'm' : undefined,
       g: encodeGenderShort(p.identification.gender),
+      dt: p.identification.dateOfBirth || undefined,
       s: p.identification.identificationStatus === 'Identified' ? 1 : undefined,
     },
     em: {
@@ -522,11 +643,13 @@ export function buildCompactEmergencyPayload(
     })),
     hd: {
       hid: handover.handoverId !== `HND-${handover.patientId}` ? handover.handoverId : undefined,
+      shid: handover.shiftId,
       tid: meta?.tokenId,
       p: p.paramedicDetails.paramedicId,
       u: p.paramedicDetails.ambulanceId,
       d: hospitalDest,
       t: p.paramedicDetails.handoverTime || handover.submittedAt || handover.updatedAt,
+      nt: p.paramedicDetails.additionalHandoverNotes || undefined,
       v: verificationCode,
       exp: meta?.expiresAt,
     },
@@ -542,6 +665,7 @@ function reconstructHandoverFromDecodedObject(parsed: any): DecodedHandoverQR | 
   // Support v2 optimized compact schema
   if (parsed.v === 2) {
     const pid = String(parsed.pid);
+    const eid = parsed.eid ? String(parsed.eid) : pid;
     const iid = parsed.iid ? String(parsed.iid) : '';
     const vCode = parsed.hd?.v;
     const edReconciled = vCode === 'R' || vCode === 'A';
@@ -572,7 +696,7 @@ function reconstructHandoverFromDecodedObject(parsed: any): DecodedHandoverQR | 
           eventId: `qr-evt-${idx}`,
           hlcTimestamp: `${new Date(t.t || nowIso).getTime()}:0001:MEDIC`,
           patientId: pid,
-          encounterId: pid,
+          encounterId: eid,
           drug: t.n || 'Treatment',
           procedureName: null,
           isProcedure: false,
@@ -601,7 +725,7 @@ function reconstructHandoverFromDecodedObject(parsed: any): DecodedHandoverQR | 
           eventId: `qr-evt-pr-${idx}`,
           hlcTimestamp: `${new Date(pr.t || nowIso).getTime()}:0001:MEDIC`,
           patientId: pid,
-          encounterId: pid,
+          encounterId: eid,
           drug: pr.n || 'Procedure',
           procedureName: pr.n || 'Procedure',
           isProcedure: true,
@@ -630,14 +754,15 @@ function reconstructHandoverFromDecodedObject(parsed: any): DecodedHandoverQR | 
 
     const clinicalProfile: PatientClinicalProfile = {
       patientId: pid,
-      encounterId: pid,
+      encounterId: eid,
+      shiftId: parsed.hd?.shid ? String(parsed.hd.shid) : undefined,
       identification: {
         patientId: pid,
         fullName: parsed.id?.n || '',
         age: typeof parsed.id?.a === 'number' ? parsed.id.a : null,
         ageUnit: parsed.id?.au === 'm' ? 'months' : 'years',
         gender: decodeGenderShort(parsed.id?.g),
-        dateOfBirth: '',
+        dateOfBirth: parsed.id?.dt || '',
         identificationStatus: parsed.id?.s === 1 || parsed.id?.n ? 'Identified' : 'Unidentified',
       },
       emergency: {
@@ -670,7 +795,7 @@ function reconstructHandoverFromDecodedObject(parsed: any): DecodedHandoverQR | 
         ambulanceId: parsed.hd?.u || '',
         hospitalDestination: hospDest,
         handoverTime: parsed.hd?.t || '',
-        additionalHandoverNotes: '',
+        additionalHandoverNotes: parsed.hd?.nt || '',
       },
       verifiedByParamedic: true,
       updatedAt: nowIso,
@@ -678,10 +803,11 @@ function reconstructHandoverFromDecodedObject(parsed: any): DecodedHandoverQR | 
     };
 
     const handover: UnifiedClinicalHandoverRecord = {
-      handoverId: parsed.hd?.hid || `HND-${pid}`,
+      handoverId: parsed.hd?.hid || `HND-${eid}`,
       patientId: pid,
-      encounterId: pid,
+      encounterId: eid,
       incidentId: iid,
+      shiftId: parsed.hd?.shid ? String(parsed.hd.shid) : undefined,
       hlcTimestamp: nextHLCTimestamp(),
       createdAt: nowIso,
       updatedAt: nowIso,
@@ -868,7 +994,6 @@ export async function encodeEncryptedHandoverQRPayload(
   handover: UnifiedClinicalHandoverRecord,
   meta?: { tokenId?: string; hospitalName?: string; expiresAt?: string }
 ): Promise<{ encryptedPayload: string; metrics: QRPayloadSizeMetrics }> {
-  const subtle = requireWebCryptoSubtle();
   const keyBytes = getActiveProvisionedKeyBytes();
 
   const unoptimizedJson = buildLegacyUnoptimizedJson(handover, meta);
@@ -889,26 +1014,7 @@ export async function encodeEncryptedHandoverQRPayload(
   const iv = new Uint8Array(12);
   globalThis.crypto.getRandomValues(iv);
 
-  const cryptoKey = await subtle.importKey(
-    'raw',
-    toExactArrayBuffer(keyBytes),
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt']
-  );
-
-  const encryptedBuf = await subtle.encrypt(
-    {
-      name: 'AES-GCM',
-      iv: toExactArrayBuffer(iv),
-      additionalData: toExactArrayBuffer(headerAad),
-      tagLength: 128,
-    },
-    cryptoKey,
-    toExactArrayBuffer(bodyBytes)
-  );
-
-  const ciphertextBytes = new Uint8Array(encryptedBuf);
+  const ciphertextBytes = await aesGcmEncryptRaw(keyBytes, iv, headerAad, bodyBytes);
   const packet = new Uint8Array(2 + iv.byteLength + ciphertextBytes.byteLength);
   packet[0] = QR_CRYPTO_MAGIC;
   packet[1] = flags;
@@ -936,6 +1042,106 @@ export async function encodeEncryptedHandoverQRPayload(
       savingsVsUnoptimizedPct,
     },
   };
+}
+
+/**
+ * Encrypts the COMPLETE `UnifiedClinicalHandoverRecord` (including full clinicalProfile,
+ * medicalHistory, verifiedRecords, paramedicNarrative, and FHIR R4 bundle) using AES-256-GCM
+ * + pako DEFLATE for Internet handover (`f2_full_<base64url>`). Never embeds keys in payload.
+ */
+export async function encodeEncryptedFullInternetHandover(
+  handover: UnifiedClinicalHandoverRecord
+): Promise<string> {
+  const keyBytes = getActiveProvisionedKeyBytes();
+  const jsonBytes = new TextEncoder().encode(JSON.stringify(handover));
+  const deflated = deflateRaw(jsonBytes, { level: 9 });
+  const compressionApplied = deflated.byteLength < jsonBytes.byteLength;
+  const bodyBytes = compressionApplied ? deflated : jsonBytes;
+
+  const flags = 0x06 | (compressionApplied ? QR_FLAG_DEFLATED : 0);
+  const headerAad = new Uint8Array([QR_CRYPTO_MAGIC, flags]);
+  const iv = new Uint8Array(12);
+  globalThis.crypto.getRandomValues(iv);
+
+  const ciphertextBytes = await aesGcmEncryptRaw(keyBytes, iv, headerAad, bodyBytes);
+  const packet = new Uint8Array(2 + iv.byteLength + ciphertextBytes.byteLength);
+  packet[0] = QR_CRYPTO_MAGIC;
+  packet[1] = flags;
+  packet.set(iv, 2);
+  packet.set(ciphertextBytes, 14);
+
+  return `f2_full_${bytesToBase64Url(packet)}`;
+}
+
+/**
+ * Decrypts and authenticates a full-record Internet handover envelope (`f2_full_...` or `e2_...`).
+ * Verifies that a provisioned key exists before attempting decryption; never fabricates a key on ED.
+ */
+export async function decodeEncryptedFullInternetHandover(
+  envelope: string
+): Promise<UnifiedClinicalHandoverRecord> {
+  const trimmed = envelope.trim();
+  if (!hasProvisionedQRKey()) {
+    throw new QRHandoverError(
+      'UNAUTHORIZED',
+      'Awaiting secure key provisioning: provision the shared EMS/ED key out-of-band.'
+    );
+  }
+
+  if (trimmed.startsWith('e2_')) {
+    const decoded = await decodeEncryptedHandoverQRPayload(trimmed);
+    if (!decoded) {
+      throw new QRHandoverError('INVALID_TOKEN', 'Invalid encrypted handover envelope.');
+    }
+    return decoded.handover;
+  }
+
+  if (!trimmed.startsWith('f2_full_')) {
+    throw new QRHandoverError('INVALID_TOKEN', 'Unsupported encrypted handover envelope format.');
+  }
+
+  let packet: Uint8Array;
+  try {
+    packet = base64UrlToBytes(trimmed.slice('f2_full_'.length));
+  } catch {
+    throw new QRHandoverError('INVALID_TOKEN', 'Malformed encrypted Internet handover encoding.');
+  }
+
+  if (packet.byteLength < 32 || packet[0] !== QR_CRYPTO_MAGIC) {
+    throw new QRHandoverError('INVALID_TOKEN', 'Corrupted encrypted Internet handover header.');
+  }
+
+  const flags = packet[1];
+  const isDeflated = Boolean(flags & QR_FLAG_DEFLATED);
+  const headerAad = packet.slice(0, 2);
+  const iv = packet.slice(2, 14);
+  const ciphertext = packet.slice(14);
+  const keyBytes = getActiveProvisionedKeyBytes();
+
+  let plaintextBytes: Uint8Array;
+  try {
+    plaintextBytes = await aesGcmDecryptRaw(keyBytes, iv, headerAad, ciphertext);
+  } catch {
+    throw new QRHandoverError(
+      'UNAUTHORIZED',
+      'Awaiting secure key provisioning: AES-256-GCM key does not match the Paramedic device key.'
+    );
+  }
+
+  try {
+    const jsonBytes = isDeflated ? inflateRaw(plaintextBytes) : plaintextBytes;
+    const parsed = JSON.parse(new TextDecoder().decode(jsonBytes)) as UnifiedClinicalHandoverRecord;
+    if (!parsed?.patientId || !parsed?.encounterId || !parsed?.clinicalProfile) {
+      throw new QRHandoverError(
+        'INVALID_TOKEN',
+        'Decrypted handover payload is missing required patient or encounter identifiers.'
+      );
+    }
+    return parsed;
+  } catch (err) {
+    if (err instanceof QRHandoverError) throw err;
+    throw new QRHandoverError('INVALID_TOKEN', 'Unable to parse decrypted handover JSON.');
+  }
 }
 
 function extractPrefixedToken(input: string, prefixes: string[]): string | null {
@@ -996,29 +1202,11 @@ export async function decodeEncryptedHandoverQRPayload(
   const iv = packet.slice(2, 14);
   const ciphertext = packet.slice(14);
 
-  const subtle = requireWebCryptoSubtle();
   const keyBytes = getActiveProvisionedKeyBytes();
 
   let plaintextBytes: Uint8Array;
   try {
-    const cryptoKey = await subtle.importKey(
-      'raw',
-      toExactArrayBuffer(keyBytes),
-      { name: 'AES-GCM', length: 256 },
-      false,
-      ['decrypt']
-    );
-    const decryptedBuf = await subtle.decrypt(
-      {
-        name: 'AES-GCM',
-        iv: toExactArrayBuffer(iv),
-        additionalData: toExactArrayBuffer(headerAad),
-        tagLength: 128,
-      },
-      cryptoKey,
-      toExactArrayBuffer(ciphertext)
-    );
-    plaintextBytes = new Uint8Array(decryptedBuf);
+    plaintextBytes = await aesGcmDecryptRaw(keyBytes, iv, headerAad, ciphertext);
   } catch {
     throw new QRHandoverError(
       'INVALID_TOKEN',
@@ -1749,7 +1937,9 @@ async function issueOrReuseHandoverQRToken(params: {
     tokenId,
     handoverId: handover.handoverId,
     patientId: handover.patientId,
+    encounterId: handover.encounterId,
     incidentId: handover.incidentId,
+    shiftId: handover.shiftId,
     hospitalName,
     qrPayloadUrl,
     status: 'ACTIVE',
@@ -2374,8 +2564,19 @@ export async function resolveEDScannedQR(params: {
       decodedEncrypted.expiresAt,
       nowMs
     );
-    const localHandover = await getHandoverById(decodedEncrypted.handover.handoverId);
-    const resolvedHandover = localHandover || decodedEncrypted.handover;
+    // Display strictly the decrypted QR payload; only enrich with ED acceptance status
+    // if this handover has already been accepted in the permanent hospital archive.
+    const hospitalAccepted = await getHospitalRecordById(decodedEncrypted.handover.handoverId);
+    const resolvedHandover: UnifiedClinicalHandoverRecord = hospitalAccepted
+      ? {
+          ...decodedEncrypted.handover,
+          edReconciled: true,
+          status: hospitalAccepted.handover.status,
+          reconciledBy: hospitalAccepted.acceptedBy,
+          reconciledAt: hospitalAccepted.acceptedAt,
+          doctorAcknowledged: hospitalAccepted.handover.doctorAcknowledged,
+        }
+      : decodedEncrypted.handover;
 
     if (actor) {
       await recordQRAccessLog({
@@ -2437,10 +2638,17 @@ export async function resolveEDScannedQR(params: {
   const decodedWeb = decodeHandoverQRPayload(trimmed);
   if (decodedWeb) {
     await assertTokenActiveInRegistry(decodedWeb.tokenId, decodedWeb.expiresAt, nowMs);
-
-    // Prefer richer local handover record when present on the same device
-    const localHandover = await getHandoverById(decodedWeb.handover.handoverId);
-    const resolvedHandover = localHandover || decodedWeb.handover;
+    const hospitalAccepted = await getHospitalRecordById(decodedWeb.handover.handoverId);
+    const resolvedHandover: UnifiedClinicalHandoverRecord = hospitalAccepted
+      ? {
+          ...decodedWeb.handover,
+          edReconciled: true,
+          status: hospitalAccepted.handover.status,
+          reconciledBy: hospitalAccepted.acceptedBy,
+          reconciledAt: hospitalAccepted.acceptedAt,
+          doctorAcknowledged: hospitalAccepted.handover.doctorAcknowledged,
+        }
+      : decodedWeb.handover;
 
     if (actor) {
       await recordQRAccessLog({
@@ -2461,9 +2669,7 @@ export async function resolveEDScannedQR(params: {
       tokenId: decodedWeb.tokenId,
       hospitalName: decodedWeb.hospitalName,
       expiresAt: decodedWeb.expiresAt,
-      verificationNote: localHandover
-        ? 'Decoded Web Record Link QR and matched local IndexedDB clinical record.'
-        : 'Decoded locally from portable Web Record Link QR payload.',
+      verificationNote: 'Decoded locally from portable Web Record Link QR payload.',
     };
   }
 

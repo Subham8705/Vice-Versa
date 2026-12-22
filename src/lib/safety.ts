@@ -1,283 +1,394 @@
-import type { ConfirmedRecord, MedUnit, SafetyCheckResult } from './types';
-import { matchIndianDrugDictionary } from '../data/indianDrugDictionary';
+import { INDIAN_DRUG_DICTIONARY, matchIndianDrugDictionary } from '../data/indianDrugDictionary';
+import { NFI_DOSE_RULES, type NfiDoseRule } from '../data/nfiSafetyRules';
+import type { ConfirmedRecord, MedReason, MedRoute, MedUnit, SafetyCheckResult } from './types';
 
-interface MaxDoseRule {
-  maxAmount: number;
+export interface SiblingDraftRecordRef {
+  drug: string;
+  dose: number;
   unit: MedUnit;
-  explanation: string;
+  administeredAt: string;
 }
 
-const MAX_DOSE_LIMITS: Record<string, MaxDoseRule> = {
-  Midazolam: {
-    maxAmount: 10,
-    unit: 'mg',
-    explanation: 'Standard adult max single dose is 10 mg (status epilepticus).',
-  },
-  Epinephrine: {
-    maxAmount: 1,
-    unit: 'mg',
-    explanation: 'Standard adult max single dose is 1 mg (cardiac arrest) or 0.5 mg (anaphylaxis).',
-  },
-  Morphine: {
-    maxAmount: 15,
-    unit: 'mg',
-    explanation: 'Standard adult single dose analgesia rarely exceeds 10–15 mg without physician order.',
-  },
-  Fentanyl: {
-    maxAmount: 200,
-    unit: 'mcg',
-    explanation: 'Standard single adult dose is 25–100 mcg. >200 mcg requires medical control.',
-  },
-  Naloxone: {
-    maxAmount: 4,
-    unit: 'mg',
-    explanation: 'Typical initial dose is 0.4–2 mg. Dosages >4 mg should be titrated with caution.',
-  },
-  Aspirin: {
-    maxAmount: 325,
-    unit: 'mg',
-    explanation: 'Standard cardiac protocol is 162–324 mg chewed.',
-  },
-  Nitroglycerin: {
-    maxAmount: 0.8,
-    unit: 'mg',
-    explanation: 'Standard sublingual dose is 0.4 mg repeated as indicated with systolic BP >90.',
-  },
-  Amiodarone: {
-    maxAmount: 300,
-    unit: 'mg',
-    explanation: 'Initial cardiac arrest bolus is 300 mg IV/IO.',
-  },
-  'Tranexamic Acid': {
-    maxAmount: 1,
-    unit: 'g',
-    explanation: 'Standard trauma hemorrhage bolus is 1 g IV/IO over 10 minutes.',
-  },
-  'TXA (Tranexamic Acid)': {
-    maxAmount: 1,
-    unit: 'g',
-    explanation: 'Standard trauma hemorrhage bolus is 1 g IV/IO over 10 minutes.',
-  },
-  Atropine: {
-    maxAmount: 3,
-    unit: 'mg',
-    explanation: 'Cumulative vagolytic limit is 3 mg. Single dose >3 mg is toxic.',
-  },
-  Ondansetron: {
-    maxAmount: 8,
-    unit: 'mg',
-    explanation: 'Standard single adult IV or ODT dose is 4–8 mg.',
-  },
-  Salbutamol: {
-    maxAmount: 5,
-    unit: 'mg',
-    explanation: 'Standard single nebulised dose is 2.5–5 mg.',
-  },
-  Ipratropium: {
-    maxAmount: 500,
-    unit: 'mcg',
-    explanation: 'Standard single nebulised adult dose is 500 mcg.',
-  },
-  Diazepam: {
-    maxAmount: 10,
-    unit: 'mg',
-    explanation: 'Standard single IV bolus is 5–10 mg.',
-  },
-  Ketamine: {
-    maxAmount: 200,
-    unit: 'mg',
-    explanation: 'Standard procedural/sedation single bolus is 1–2 mg/kg (capped at 200 mg).',
-  },
-  'Dextrose (D50)': {
-    maxAmount: 50,
-    unit: 'ml',
-    explanation: 'Standard single ampule is 50 ml of 50% dextrose (25 g).',
-  },
-  'Dextrose 50%': {
-    maxAmount: 50,
-    unit: 'ml',
-    explanation: 'Standard single adult bolus is 50 ml of 50% dextrose.',
-  },
-  'Oral Glucose': {
-    maxAmount: 30,
-    unit: 'g',
-    explanation: 'Standard oral gel dose is 15–30 g if airway intact.',
-  },
-  Glucagon: {
-    maxAmount: 1,
-    unit: 'mg',
-    explanation: 'Standard adult IM/IN dose is 1 mg.',
-  },
-  Paracetamol: {
-    maxAmount: 1000,
-    unit: 'mg',
-    explanation: 'Standard adult single dose is 500–1000 mg (max 4 g/24h).',
-  },
-  Diclofenac: {
-    maxAmount: 75,
-    unit: 'mg',
-    explanation: 'Standard adult single IM/IV dose is 75 mg.',
-  },
-  Tramadol: {
-    maxAmount: 100,
-    unit: 'mg',
-    explanation: 'Standard adult single dose is 50–100 mg.',
-  },
-  Pantoprazole: {
-    maxAmount: 80,
-    unit: 'mg',
-    explanation: 'Standard adult IV/oral single dose is 40 mg.',
-  },
-  Oxygen: {
-    maxAmount: 15,
-    unit: 'L/min',
-    explanation: 'High-flow non-rebreather delivery is typically capped at 15 L/min.',
-  },
-  'Normal Saline': {
-    maxAmount: 2000,
-    unit: 'ml',
-    explanation: 'Rapid bolus should be reassessed after each 500–1000 ml infusion.',
-  },
-  '0.9% Sodium Chloride': {
-    maxAmount: 2000,
-    unit: 'ml',
-    explanation: 'Rapid bolus should be reassessed after each 500–1000 ml infusion.',
-  },
-};
-
-// Hard upper emergency bounds triggering prominent HIGH-RISK DOSE alerts
-const CRITICAL_HIGH_RISK_BOUNDS: Record<string, MaxDoseRule> = {
-  Epinephrine: {
-    maxAmount: 5,
-    unit: 'mg',
-    explanation: 'Exceeds safe emergency cumulative/bolus bound (>5 mg Epinephrine). Verify units (mg vs mcg).',
-  },
-  Atropine: {
-    maxAmount: 5,
-    unit: 'mg',
-    explanation: 'Exceeds safe emergency bound (>5 mg Atropine).',
-  },
-  Midazolam: {
-    maxAmount: 20,
-    unit: 'mg',
-    explanation: 'Exceeds safe emergency bound (>20 mg Midazolam — high respiratory depression risk).',
-  },
-  Paracetamol: {
-    maxAmount: 4000,
-    unit: 'mg',
-    explanation: 'Exceeds safe 4000 mg (4 g) limit — acute hepatotoxicity risk.',
-  },
-  Morphine: {
-    maxAmount: 20,
-    unit: 'mg',
-    explanation: 'Exceeds safe emergency single-bolus bound (>20 mg Morphine).',
-  },
-  Fentanyl: {
-    maxAmount: 400,
-    unit: 'mcg',
-    explanation: 'Exceeds safe emergency bound (>400 mcg Fentanyl — verify mcg vs mg).',
-  },
-  Aspirin: {
-    maxAmount: 600,
-    unit: 'mg',
-    explanation: 'Exceeds acute emergency antiplatelet upper bound (>600 mg).',
-  },
-  Diclofenac: {
-    maxAmount: 150,
-    unit: 'mg',
-    explanation: 'Exceeds safe adult daily dose limit (>150 mg Diclofenac).',
-  },
-  Amiodarone: {
-    maxAmount: 450,
-    unit: 'mg',
-    explanation: 'Exceeds emergency single bolus bound (>450 mg Amiodarone).',
-  },
-  Naloxone: {
-    maxAmount: 10,
-    unit: 'mg',
-    explanation: 'Exceeds standard resuscitation reversal bound (>10 mg Naloxone).',
-  },
-};
-
-function convertDose(amount: number, fromUnit: MedUnit, toUnit: MedUnit): number | null {
-  if (fromUnit === toUnit) return amount;
-
-  if (fromUnit === 'mg' && toUnit === 'mcg') return amount * 1000;
-  if (fromUnit === 'mcg' && toUnit === 'mg') return amount / 1000;
-
-  if (fromUnit === 'g' && toUnit === 'mg') return amount * 1000;
-  if (fromUnit === 'mg' && toUnit === 'g') return amount / 1000;
-
-  return null;
+export interface SafetyPatientContext {
+  patientAge?: number | null;
+  patientAgeUnit?: 'years' | 'months';
+  patientWeightKg?: number | null;
+  route?: MedRoute | null;
+  reason?: MedReason | null;
+  siblingDraftItems?: SiblingDraftRecordRef[];
 }
 
-function resolveCanonicalGeneric(drugInput: string): string {
-  // Strip trailing " (Brand)" if present before matching dictionary
-  const baseName = drugInput.replace(/\s*\([^)]+\)\s*$/, '').trim();
-  const matched = matchIndianDrugDictionary(baseName);
-  return matched ? matched.entry.generic : baseName;
+const MASS_TO_MCG: Record<string, number> = {
+  mcg: 1,
+  mg: 1000,
+  g: 1_000_000,
+};
+
+function normalizeLookupKey(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[()]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function normalizeRouteToken(route?: MedRoute | string | null): string | null {
+  if (!route) return null;
+  const norm = route.trim().toLowerCase();
+  if (!norm || norm === 'n/a' || norm === 'na') return null;
+  if (norm === 'iv push' || norm === 'ivp' || norm === 'i.v.' || norm === 'intravenous') {
+    return 'IV';
+  }
+  if (norm === 'im' || norm === 'i.m.' || norm === 'intramuscular') return 'IM';
+  if (norm === 'io' || norm === 'i.o.' || norm === 'intraosseous') return 'IO';
+  if (norm === 'sc' || norm === 'sq' || norm === 'subcut' || norm === 'subcutaneous') return 'SC';
+  if (norm === 'po' || norm === 'p.o.' || norm === 'by mouth' || norm === 'orally' || norm === 'oral') {
+    return 'oral';
+  }
+  if (norm === 'sl' || norm === 's.l.' || norm === 'sub-lingual' || norm === 'sublingual') {
+    return 'sublingual';
+  }
+  if (norm === 'in' || norm === 'i.n.' || norm === 'nasal' || norm === 'intranasal') {
+    return 'intranasal';
+  }
+  if (norm === 'neb' || norm === 'nebulized' || norm === 'nebulised') {
+    return 'nebulised';
+  }
+  if (norm === 'mdi' || norm === 'inhaler' || norm === 'inhalation' || norm === 'inhaled') {
+    return 'inhaled';
+  }
+  return route.trim();
+}
+
+function ruleMatchesRoute(rule: NfiDoseRule, canonicalRoute: string | null): boolean {
+  if (!rule.routes || rule.routes.length === 0) return true;
+  if (!canonicalRoute) return false;
+  return rule.routes.some((r) => normalizeRouteToken(r) === canonicalRoute);
+}
+
+function resolveAgeYears(context?: SafetyPatientContext): number | null {
+  const rawAge = context?.patientAge;
+  if (rawAge === null || rawAge === undefined || !Number.isFinite(rawAge) || rawAge < 0) {
+    return null;
+  }
+  return context?.patientAgeUnit === 'months' ? rawAge / 12 : rawAge;
+}
+
+function ruleMatchesAge(rule: NfiDoseRule, ageYears: number): boolean {
+  if (rule.minAgeYears !== undefined && ageYears < rule.minAgeYears) return false;
+  if (rule.maxAgeYears !== undefined && ageYears > rule.maxAgeYears) return false;
+  return true;
+}
+
+function ruleMatchesWeight(rule: NfiDoseRule, weightKg: number): boolean {
+  if (rule.minWeightKg !== undefined && weightKg < rule.minWeightKg) return false;
+  if (rule.maxWeightKg !== undefined && weightKg > rule.maxWeightKg) return false;
+  return true;
+}
+
+function extractShortPageRef(sourcePageOrSection: string): string {
+  const match = sourcePageOrSection.match(/\b(pp?\.\s*\d+(?:\s*-\s*\d+)?)/i);
+  return match ? `NFI 2026 ${match[1]}` : 'NFI 2026';
+}
+
+function formatWindowLabel(minutes: number): string {
+  if (minutes % 1440 === 0) {
+    const days = minutes / 1440;
+    return days === 1 ? '24-hour' : `${days * 24}-hour`;
+  }
+  if (minutes % 60 === 0) {
+    const hours = minutes / 60;
+    return `${hours}-hour`;
+  }
+  return `${minutes}-minute`;
+}
+
+function formatUsualRange(rule: NfiDoseRule): string {
+  if (rule.usualDoseMin !== undefined && rule.usualDoseMax !== undefined) {
+    return rule.usualDoseMin === rule.usualDoseMax
+      ? `${rule.usualDoseMax} ${rule.unit}`
+      : `${rule.usualDoseMin}-${rule.usualDoseMax} ${rule.unit}`;
+  }
+  if (rule.usualDoseMax !== undefined) {
+    return `up to ${rule.usualDoseMax} ${rule.unit}`;
+  }
+  if (rule.weightDoseRange) {
+    const w = rule.weightDoseRange;
+    const base =
+      w.minPerKg === w.maxPerKg
+        ? `${w.maxPerKg} ${w.unitPerKg}/kg`
+        : `${w.minPerKg}-${w.maxPerKg} ${w.unitPerKg}/kg`;
+    return w.maxSingleDose !== undefined ? `${base} (max single ${w.maxSingleDose} ${w.unitPerKg})` : base;
+  }
+  return 'see clinical reference';
 }
 
 /**
- * Runs zero-assumption clinical safety checks:
- * 1. Critical high-risk emergency upper-bound alerts (e.g. Epinephrine > 5 mg, Atropine > 5 mg, Midazolam > 20 mg)
- * 2. Standard single-dose protocol thresholds
- * 3. Duplicate administration within 2 minutes
+ * Converts between metric mass units (g, mg, mcg). Incompatible dimensions
+ * return null so volumetric/flow units (ml, L/min, J) never silently pass
+ * mass-based threshold checks.
+ */
+export function convertDose(dose: number, fromUnit: MedUnit, toUnit: MedUnit): number | null {
+  if (fromUnit === toUnit) return dose;
+  if (fromUnit in MASS_TO_MCG && toUnit in MASS_TO_MCG) {
+    const inMcg = dose * MASS_TO_MCG[fromUnit];
+    return inMcg / MASS_TO_MCG[toUnit];
+  }
+  return null;
+}
+
+/**
+ * Normalizes generic names, Indian brand names, EMS shorthand, and common
+ * spelling variants to a canonical generic drug identifier before rule checks.
+ */
+export function resolveCanonicalGeneric(rawDrug: string): string {
+  const trimmed = rawDrug.trim();
+  if (!trimmed) return '';
+  const norm = normalizeLookupKey(trimmed);
+
+  for (const rule of NFI_DOSE_RULES) {
+    if (normalizeLookupKey(rule.genericDrug) === norm) {
+      return rule.genericDrug;
+    }
+    if (rule.aliasesAndBrands.some((alias) => normalizeLookupKey(alias) === norm)) {
+      return rule.genericDrug;
+    }
+  }
+
+  for (const entry of INDIAN_DRUG_DICTIONARY) {
+    if (normalizeLookupKey(entry.generic) === norm) {
+      return entry.generic;
+    }
+    if (entry.aliases.some((alias) => normalizeLookupKey(alias) === norm)) {
+      return entry.generic;
+    }
+  }
+
+  const dictMatch = matchIndianDrugDictionary(trimmed);
+  if (dictMatch) {
+    return dictMatch.entry.generic;
+  }
+
+  return trimmed;
+}
+
+/**
+ * Retrieves curated rule metadata for a normalized or raw drug name (read-only).
+ */
+export function getSafetyRulesForDrug(drugName: string): readonly NfiDoseRule[] {
+  const canonical = resolveCanonicalGeneric(drugName);
+  const normCanonical = normalizeLookupKey(canonical);
+  return NFI_DOSE_RULES.filter(
+    (rule) => normalizeLookupKey(rule.genericDrug) === normCanonical
+  );
+}
+
+/**
+ * Evaluates administered dose against verified NFI 2026 quantitative ceilings only.
+ * Emits a concise alert (and requires acknowledgement) ONLY when:
+ * 1. A numeric dose > 0 and valid unit are present,
+ * 2. A verified rule applies to the drug, age, weight, route, and indication context, and
+ * 3. The converted dose exceeds that verified single or cumulative ceiling.
  */
 export function checkSafety(
   drug: string,
   dose: number,
   unit: MedUnit,
   existingRecords: ConfirmedRecord[],
-  currentTime: Date = new Date()
+  currentTime: Date = new Date(),
+  context?: SafetyPatientContext
 ): SafetyCheckResult {
   const warnings: string[] = [];
-  const trimmedDrug = drug.trim();
-  if (!trimmedDrug) {
+  const pushUnique = (msg: string) => {
+    if (!warnings.includes(msg)) {
+      warnings.push(msg);
+    }
+  };
+
+  if (!Number.isFinite(dose) || dose <= 0 || !unit || unit === 'N/A') {
     return { warnings, isWarning: false };
   }
 
-  const canonicalDrug = resolveCanonicalGeneric(trimmedDrug);
-
-  // 1. Critical High-Risk Emergency Bound Check
-  const criticalRule = CRITICAL_HIGH_RISK_BOUNDS[canonicalDrug];
-  if (criticalRule && unit !== 'N/A') {
-    const converted = convertDose(dose, unit, criticalRule.unit);
-    if (converted !== null && converted > criticalRule.maxAmount) {
-      warnings.push(
-        `CRITICAL HIGH-RISK DOSE: ${dose} ${unit} of ${canonicalDrug} exceeds emergency limit (${criticalRule.maxAmount} ${criticalRule.unit}). ${criticalRule.explanation}`
-      );
-    }
+  const canonicalDrug = resolveCanonicalGeneric(drug);
+  if (!canonicalDrug) {
+    return { warnings, isWarning: false };
   }
 
-  // 2. Standard Protocol Single-Dose Warning (skip duplicating identical rule message if already flagged critical for same threshold)
-  const rule = MAX_DOSE_LIMITS[canonicalDrug];
-  if (rule && unit !== 'N/A') {
-    const converted = convertDose(dose, unit, rule.unit);
-    if (converted !== null && converted > rule.maxAmount) {
-      warnings.push(
-        `High Dose Warning: ${dose} ${unit} exceeds standard prehospital single dose limit of ${rule.maxAmount} ${rule.unit}. ${rule.explanation}`
-      );
-    }
+  const allRules = getSafetyRulesForDrug(canonicalDrug);
+  const verifiedRules = allRules.filter(
+    (r) =>
+      r.verificationStatus === 'verified_nfi_indian_reference' &&
+      r.ruleType !== 'manual_review_only'
+  );
+  if (verifiedRules.length === 0) {
+    return { warnings, isWarning: false };
   }
 
-  // 3. Duplicate Check within 2 minutes (120,000 ms)
-  const TWO_MINUTES_MS = 2 * 60 * 1000;
-  const currentMs = currentTime.getTime();
+  const ageYears = resolveAgeYears(context);
+  const canonicalRoute = normalizeRouteToken(context?.route);
+  const canonicalReason = context?.reason?.trim().toLowerCase() || null;
+  const weightKg =
+    context?.patientWeightKg !== null &&
+    context?.patientWeightKg !== undefined &&
+    Number.isFinite(context.patientWeightKg) &&
+    context.patientWeightKg > 0
+      ? context.patientWeightKg
+      : null;
 
-  for (const record of existingRecords) {
-    const existingGeneric = resolveCanonicalGeneric(record.drug);
-    if (existingGeneric.toLowerCase() === canonicalDrug.toLowerCase()) {
-      const recordTime = new Date(record.administeredAt).getTime();
-      const diffMs = Math.abs(currentMs - recordTime);
-
-      if (diffMs <= TWO_MINUTES_MS) {
-        const secondsAgo = Math.max(1, Math.round(diffMs / 1000));
-        const routeNote = record.route && record.route !== 'N/A' ? ` via ${record.route}` : '';
-        warnings.push(
-          `Possible Duplicate Warning: ${record.drug} ${record.dose} ${record.unit}${routeNote} was already logged ~${secondsAgo}s ago.`
+  // 1. Patient age scoping: never apply adult limits to children or unverified pediatric brackets.
+  let candidateRules =
+    ageYears !== null
+      ? verifiedRules.filter((rule) => ruleMatchesAge(rule, ageYears))
+      : verifiedRules.filter(
+          (rule) => rule.patientScope === 'adult' || rule.patientScope === 'all_ages'
         );
-        break;
+
+  if (candidateRules.length === 0) {
+    return { warnings, isWarning: false };
+  }
+
+  // 2. Weight scoping: skip weight-based rules when patient weight is absent.
+  candidateRules = candidateRules.filter((rule) => {
+    if (rule.requiresWeightKg && weightKg === null) return false;
+    if (weightKg !== null) return ruleMatchesWeight(rule, weightKg);
+    return true;
+  });
+
+  if (candidateRules.length === 0) {
+    return { warnings, isWarning: false };
+  }
+
+  // 3. Route scoping: when route is spoken, match only verified rules for that route.
+  // When route is omitted, apply only if all rules for this drug share one single route family.
+  const allDrugRoutes = new Set(
+    allRules.flatMap((r) => (r.routes || []).map((rt) => normalizeRouteToken(rt) || rt))
+  );
+  candidateRules = candidateRules.filter((rule) => {
+    if (!rule.routes || rule.routes.length === 0) return true;
+    if (canonicalRoute !== null) return ruleMatchesRoute(rule, canonicalRoute);
+    return allDrugRoutes.size <= 1;
+  });
+
+  if (candidateRules.length === 0) {
+    return { warnings, isWarning: false };
+  }
+
+  // 4. Indication scoping: match recorded indication or non-locked rules only.
+  if (canonicalReason !== null) {
+    const exactInd = candidateRules.filter(
+      (r) => r.indications && r.indications.some((ind) => ind.toLowerCase() === canonicalReason)
+    );
+    const generalInd = candidateRules.filter((r) => !r.indications || r.indications.length === 0);
+    candidateRules = exactInd.length > 0 ? exactInd : generalInd;
+  } else {
+    candidateRules = candidateRules.filter(
+      (r) =>
+        !r.indications ||
+        r.indications.length === 0 ||
+        r.indications.some((ind) => ind.toLowerCase() === 'other medical')
+    );
+  }
+
+  if (candidateRules.length === 0) {
+    return { warnings, isWarning: false };
+  }
+
+  // If multiple verified brackets remain (e.g. generic adult ceiling without age or indication split),
+  // check against the highest applicable upper ceiling so mid-range valid doses never false-alert.
+  const rulesToEvaluate: NfiDoseRule[] =
+    candidateRules.length > 1
+      ? [...candidateRules]
+          .sort(
+            (a, b) =>
+              (b.usualDoseMax ?? b.maxCumulativeDose ?? 0) -
+              (a.usualDoseMax ?? a.maxCumulativeDose ?? 0)
+          )
+          .slice(0, 1)
+      : candidateRules;
+
+  for (const rule of rulesToEvaluate) {
+    const refLabel = extractShortPageRef(rule.sourcePageOrSection);
+    let singleDoseExceeded = false;
+
+    if (rule.requiresWeightKg && rule.weightDoseRange && weightKg !== null) {
+      const convertedForWeight = convertDose(dose, unit, rule.weightDoseRange.unitPerKg);
+      if (convertedForWeight !== null) {
+        const perKg = convertedForWeight / weightKg;
+        const maxPerKg = rule.weightDoseRange.maxPerKg;
+        const maxSingle = rule.weightDoseRange.maxSingleDose;
+        if (
+          perKg > maxPerKg + 1e-6 ||
+          (maxSingle !== undefined && convertedForWeight > maxSingle + 1e-6)
+        ) {
+          singleDoseExceeded = true;
+          pushUnique(
+            `${canonicalDrug} ${dose} ${unit} (${perKg.toFixed(2)} ${rule.weightDoseRange.unitPerKg}/kg) exceeds ${refLabel} limit (${formatUsualRange(rule)}). Clinical review required.`
+          );
+        }
+      }
+    }
+
+    const convertedDose = convertDose(dose, unit, rule.unit);
+    if (convertedDose === null) {
+      continue;
+    }
+
+    if (rule.usualDoseMax !== undefined && convertedDose > rule.usualDoseMax) {
+      singleDoseExceeded = true;
+      pushUnique(
+        `${canonicalDrug} ${dose} ${unit} exceeds the ${refLabel} usual dose (${formatUsualRange(rule)}). Clinical review required.`
+      );
+    }
+
+    if (
+      rule.ruleType === 'cumulative' &&
+      rule.cumulativeWindowMinutes !== undefined &&
+      rule.maxCumulativeDose !== undefined
+    ) {
+      const windowMs = rule.cumulativeWindowMinutes * 60_000;
+      const currentMs = currentTime.getTime();
+      let priorTotal = 0;
+
+      for (const rec of existingRecords) {
+        const recCanonical = resolveCanonicalGeneric(rec.drug || rec.intervention || '');
+        if (recCanonical.toLowerCase() !== canonicalDrug.toLowerCase()) continue;
+        if (!Number.isFinite(rec.dose) || rec.dose <= 0 || rec.unit === 'N/A') continue;
+
+        const recTime = new Date(rec.administeredAt).getTime();
+        if (isNaN(recTime)) continue;
+        const deltaMs = currentMs - recTime;
+        if (deltaMs >= 0 && deltaMs <= windowMs) {
+          const convertedPrior = convertDose(rec.dose, rec.unit, rule.unit);
+          if (convertedPrior !== null) {
+            priorTotal += convertedPrior;
+          }
+        }
+      }
+
+      for (const sib of context?.siblingDraftItems || []) {
+        const sibCanonical = resolveCanonicalGeneric(sib.drug || '');
+        if (sibCanonical.toLowerCase() !== canonicalDrug.toLowerCase()) continue;
+        if (!Number.isFinite(sib.dose) || sib.dose <= 0 || sib.unit === 'N/A') continue;
+
+        const sibTime = new Date(sib.administeredAt).getTime();
+        if (isNaN(sibTime) || Math.abs(currentMs - sibTime) <= windowMs) {
+          const convertedSib = convertDose(sib.dose, sib.unit, rule.unit);
+          if (convertedSib !== null) {
+            priorTotal += convertedSib;
+          }
+        }
+      }
+
+      const totalWithAll = priorTotal + convertedDose;
+      const showCumulativeWarning =
+        totalWithAll > rule.maxCumulativeDose &&
+        (!singleDoseExceeded || priorTotal > 0);
+
+      if (showCumulativeWarning) {
+        pushUnique(
+          `${canonicalDrug} ${formatWindowLabel(rule.cumulativeWindowMinutes)} total (${totalWithAll} ${rule.unit}) exceeds ${refLabel} limit (${rule.maxCumulativeDose} ${rule.unit}). Clinical review required.`
+        );
       }
     }
   }

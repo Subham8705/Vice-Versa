@@ -911,6 +911,21 @@ describe('QR-Based Structured Patient Clinical Handover System', () => {
     // Strictly two views (Paramedic & Emergency Dept)
     expect(headerSrc).not.toContain('Doctor Portal');
     expect(headerSrc).not.toContain('Doctor View');
+
+    // Clean ED Print Record stylesheet & chrome hiding rules
+    const cssSrc = readFileSync(path.resolve(__dirname, '../../index.css'), 'utf8');
+    expect(cssSrc).toContain('@page');
+    expect(cssSrc).toContain('size: A4 portrait');
+    expect(cssSrc).toContain('#ed-scanned-patient-record.ed-print-document');
+    expect(headerSrc).toContain('print:hidden');
+    expect(edDashboardSrc).toContain('print:hidden');
+    const handoverDocSrc = readFileSync(
+      path.resolve(__dirname, '../../components/HandoverDocumentView.tsx'),
+      'utf8'
+    );
+    expect(edScannerSrc).toContain('HandoverDocumentView');
+    expect(handoverDocSrc).toContain('ed-print-document');
+    expect(handoverDocSrc).toContain('F2R · Field-to-Record Emergency Patient Handover');
   });
 
   it('22-24. Optimizes emergency payload with pako DEFLATE + AES-256-GCM, omits uncollected history/unknown negatives, measures byte savings, and rejects tampered/wrong-key payloads', async () => {

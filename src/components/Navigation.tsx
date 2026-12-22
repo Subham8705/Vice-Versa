@@ -3,7 +3,6 @@ import {
   Mic,
   ClipboardList,
   Shield,
-  MonitorDot,
   Stethoscope,
   X,
   Download,
@@ -40,9 +39,6 @@ export const Navigation: React.FC<NavigationProps> = ({
   activeTab,
   onSelectTab,
   recordCount,
-  viewMode,
-  onSelectViewMode,
-  hasIncomingAlert,
   isOpen,
   onClose,
   onExportRunSheet,
@@ -53,7 +49,6 @@ export const Navigation: React.FC<NavigationProps> = ({
   onSelectPatient,
   onCreatePatient,
 }) => {
-  const isHospital = viewMode === 'hospital';
 
   // Close drawer on Escape key
   useEffect(() => {
@@ -217,10 +212,10 @@ export const Navigation: React.FC<NavigationProps> = ({
                 </div>
               )}
 
-              {/* Paramedic Workflow Links */}
+              {/* Paramedic Workspace Section Jump Links */}
               <div className="space-y-2">
                 <span className="text-[10px] font-bold uppercase tracking-widest text-slate-400 block px-1">
-                  Paramedic Workflow
+                  Jump to Section
                 </span>
 
                 <button
@@ -404,133 +399,44 @@ export const Navigation: React.FC<NavigationProps> = ({
         </aside>
       </div>
 
-      {/* Mobile Native-App Floating Bottom Dock */}
+      {/* Mobile Floating Section Dock (Paramedic-only; never exposes ED role switch) */}
       <nav
         aria-label="Mobile Navigation"
-        className={`md:hidden fixed bottom-0 left-0 right-0 z-40 pb-safe shadow-[0_-8px_28px_rgba(15,23,42,0.12)] backdrop-blur-xl border-t transition-colors ${
-          isHospital
-            ? 'bg-[#070B13]/95 border-white/[0.08] text-slate-300'
-            : 'bg-white/95 border-slate-200/80 text-slate-700'
-        }`}
+        className="md:hidden fixed bottom-0 left-0 right-0 z-40 pb-safe shadow-[0_-8px_28px_rgba(15,23,42,0.12)] backdrop-blur-xl border-t bg-white/95 border-slate-200/80 text-slate-700"
       >
-        <div className="grid grid-cols-4 max-w-md mx-auto px-2 py-1.5">
-          {/* Tab 1: Capture */}
+        <div className="grid grid-cols-3 max-w-md mx-auto px-2 py-1.5">
           <button
-            id="nav-tab-capture-mobile"
             type="button"
             onClick={() => {
-              onSelectViewMode('paramedic');
-              onSelectTab('capture');
-              onClose();
-            }}
-            className={`flex flex-col items-center justify-center py-1 px-1 min-h-[52px] rounded-2xl transition-all active:scale-95 ${
-              viewMode === 'paramedic' && activeTab === 'capture'
-                ? 'text-teal-700 font-bold'
-                : 'text-slate-500 hover:text-slate-800 font-medium'
-            }`}
-          >
-            <div
-              className={`px-3 py-1 rounded-full mb-0.5 transition-all ${
-                viewMode === 'paramedic' && activeTab === 'capture'
-                  ? 'bg-teal-100/90 text-teal-700'
-                  : ''
-              }`}
-            >
-              <Mic className="w-4 h-4" />
-            </div>
-            <span className="text-[11px] tracking-tight">Capture</span>
-          </button>
-
-          {/* Tab 2: Patient Info */}
-          <button
-            id="nav-tab-clinical-mobile"
-            type="button"
-            onClick={() => {
-              onSelectViewMode('paramedic');
               onSelectTab('clinical');
               onClose();
             }}
-            className={`flex flex-col items-center justify-center py-1 px-1 min-h-[52px] rounded-2xl transition-all active:scale-95 ${
-              viewMode === 'paramedic' && activeTab === 'clinical'
-                ? 'text-teal-700 font-bold'
-                : 'text-slate-500 hover:text-slate-800 font-medium'
-            }`}
+            className="flex flex-col items-center justify-center py-1 px-1 min-h-[48px] rounded-xl text-slate-700 hover:text-teal-700 font-semibold"
           >
-            <div
-              className={`px-3 py-1 rounded-full mb-0.5 transition-all ${
-                viewMode === 'paramedic' && activeTab === 'clinical'
-                  ? 'bg-teal-100/90 text-teal-700'
-                  : ''
-              }`}
-            >
-              <UserRoundCheck className="w-4 h-4" />
-            </div>
-            <span className="text-[11px] tracking-tight">Patient</span>
+            <UserRoundCheck className="w-4 h-4 mb-0.5" />
+            <span className="text-[11px]">Patient</span>
           </button>
-
-          {/* Tab 2: Run-sheet */}
           <button
-            id="nav-tab-runsheet-mobile"
             type="button"
             onClick={() => {
-              onSelectViewMode('paramedic');
+              onSelectTab('capture');
+              onClose();
+            }}
+            className="flex flex-col items-center justify-center py-1 px-1 min-h-[48px] rounded-xl text-slate-700 hover:text-teal-700 font-semibold"
+          >
+            <Mic className="w-4 h-4 mb-0.5" />
+            <span className="text-[11px]">Voice &amp; Med</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
               onSelectTab('runsheet');
               onClose();
             }}
-            className={`flex flex-col items-center justify-center py-1 px-1 min-h-[52px] rounded-2xl transition-all active:scale-95 relative ${
-              viewMode === 'paramedic' && activeTab === 'runsheet'
-                ? 'text-teal-700 font-bold'
-                : 'text-slate-500 hover:text-slate-800 font-medium'
-            }`}
+            className="flex flex-col items-center justify-center py-1 px-1 min-h-[48px] rounded-xl text-slate-700 hover:text-teal-700 font-semibold"
           >
-            <div
-              className={`px-3.5 py-1 rounded-full mb-0.5 transition-all ${
-                viewMode === 'paramedic' && activeTab === 'runsheet'
-                  ? 'bg-teal-100/90 text-teal-700'
-                  : ''
-              }`}
-            >
-              <ClipboardList className="w-4 h-4" />
-            </div>
-            <div className="flex items-center gap-1">
-              <span className="text-[11px] tracking-tight">Run-Sheet</span>
-              {recordCount > 0 && (
-                <span className="bg-teal-600 text-white text-[9px] font-bold tabular-nums px-1.5 rounded-full min-w-[16px] text-center">
-                  {recordCount}
-                </span>
-              )}
-            </div>
-          </button>
-
-          {/* Tab 3: Emergency Dept */}
-          <button
-            id="nav-tab-hospital-mobile"
-            type="button"
-            onClick={() => {
-              onClose();
-              onSelectViewMode('hospital');
-            }}
-            className={`flex flex-col items-center justify-center py-1 px-1 min-h-[52px] rounded-2xl transition-all active:scale-95 relative ${
-              viewMode === 'hospital'
-                ? 'text-teal-300 font-bold'
-                : 'text-slate-500 hover:text-slate-800 font-medium'
-            }`}
-          >
-            <div
-              className={`px-3.5 py-1 rounded-full mb-0.5 transition-all ${
-                viewMode === 'hospital'
-                  ? 'bg-teal-500/20 text-teal-300 ring-1 ring-teal-400/40'
-                  : ''
-              }`}
-            >
-              <MonitorDot className="w-4 h-4" />
-            </div>
-            <div className="flex items-center gap-1">
-              <span className="text-[11px] tracking-tight">ED Bay</span>
-              {hasIncomingAlert && (
-                <span className="w-2 h-2 rounded-full bg-amber-400 animate-ping" />
-              )}
-            </div>
+            <ClipboardList className="w-4 h-4 mb-0.5" />
+            <span className="text-[11px]">Treatments ({recordCount})</span>
           </button>
         </div>
       </nav>
