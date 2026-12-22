@@ -1,6 +1,7 @@
 import React from 'react';
 import { Wifi, WifiOff, Activity, LogOut, Menu, X, ShieldCheck, AlertTriangle } from 'lucide-react';
 import { useNetworkStatus } from '../lib/useNetworkStatus';
+import { useAuth } from '../context/AuthContext';
 import type { AuthenticatedUser } from '../lib/authClient';
 import type { ViewMode } from '../lib/types';
 
@@ -22,7 +23,21 @@ export const Header: React.FC<HeaderProps> = ({
   onToggleSidebar,
 }) => {
   const { isOnline } = useNetworkStatus();
+  const { user: firebaseUser, logout: firebaseLogout } = useAuth();
   const isHospital = viewMode === 'hospital';
+
+  const handleSignOut = async () => {
+    if (onLogout) {
+      onLogout();
+    }
+    if (firebaseUser) {
+      await firebaseLogout();
+    }
+  };
+
+  const userInitial = (firebaseUser?.displayName || firebaseUser?.email || 'U')
+    .charAt(0)
+    .toUpperCase();
 
   return (
     <header
@@ -170,11 +185,38 @@ export const Header: React.FC<HeaderProps> = ({
             )}
           </div>
 
-          {onLogout && (
+          {firebaseUser && (
+            <div
+              id="header-firebase-user"
+              className={`hidden md:flex items-center gap-2 px-2.5 py-1 rounded-xl border text-xs ${
+                isHospital
+                  ? 'bg-white/[0.04] border-white/[0.1] text-slate-200'
+                  : 'bg-slate-50 border-slate-200 text-slate-700'
+              }`}
+              title={firebaseUser.email || undefined}
+            >
+              {firebaseUser.photoURL ? (
+                <img
+                  src={firebaseUser.photoURL}
+                  alt=""
+                  className="w-5 h-5 rounded-full object-cover shrink-0"
+                />
+              ) : (
+                <span className="w-5 h-5 rounded-full bg-[#0F766E] text-white text-[10px] font-bold flex items-center justify-center shrink-0">
+                  {userInitial}
+                </span>
+              )}
+              <span className="font-medium truncate max-w-[150px]">
+                {firebaseUser.email}
+              </span>
+            </div>
+          )}
+
+          {(onLogout || firebaseUser) && (
             <button
               id="btn-logout"
               type="button"
-              onClick={onLogout}
+              onClick={() => void handleSignOut()}
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors ${
                 isHospital
                   ? 'bg-white/[0.06] hover:bg-rose-500/20 text-slate-200 hover:text-rose-200 border-white/[0.12]'
@@ -182,7 +224,7 @@ export const Header: React.FC<HeaderProps> = ({
               }`}
             >
               <LogOut className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Logout</span>
+              <span className="hidden sm:inline">Sign Out</span>
             </button>
           )}
         </div>

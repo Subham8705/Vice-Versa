@@ -1,7 +1,10 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
+import { Loader2 } from 'lucide-react';
 import './index.css';
 import App from './App.tsx';
+import { AuthProvider, useAuth } from './context/AuthContext';
+import { AuthScreen } from './components/AuthScreen';
 
 const RELOAD_COOLDOWN_KEY = 'f2r_pwa_reload_ts';
 const RELOAD_COOLDOWN_MS = 10000;
@@ -36,8 +39,29 @@ if (typeof window !== 'undefined') {
   }
 }
 
+function AuthGate() {
+  const { isAuthenticated, loading } = useAuth();
+
+  if (loading) {
+    return (
+      <div className="min-h-screen bg-[#F8FAFC] flex flex-col items-center justify-center gap-3 text-slate-600">
+        <Loader2 className="w-7 h-7 animate-spin text-[#0F766E]" />
+        <p className="text-xs font-semibold">Loading F2R...</p>
+      </div>
+    );
+  }
+
+  if (!isAuthenticated) {
+    return <AuthScreen />;
+  }
+
+  return <App />;
+}
+
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <App />
+    <AuthProvider>
+      <AuthGate />
+    </AuthProvider>
   </StrictMode>
 );

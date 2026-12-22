@@ -14,10 +14,9 @@ import type {
 import { RunSheetTab } from './components/RunSheetTab';
 import { HospitalDashboard } from './components/HospitalDashboard';
 import { ScannedHandoverPage } from './components/ScannedHandoverPage';
-import { SignInPage } from './components/SignInPage';
 import { ThreeChannelTransferPanel } from './components/ThreeChannelTransferPanel';
+import { useAuth } from './context/AuthContext';
 import {
-  fetchCurrentSession,
   refreshActiveSession,
   resolveAuthorizedRoute,
   signOutSession,
@@ -69,10 +68,32 @@ function parseScannedRouteFromLocation(): string {
 }
 
 export function App() {
-  const [authChecking, setAuthChecking] = useState(true);
-  const [authUser, setAuthUser] = useState<AuthenticatedUser | null>(null);
+  const { user: firebaseUser, demoUser, role: authRole, logout: firebaseLogout } = useAuth();
   const [needsReverification, setNeedsReverification] = useState(false);
   const [permissionBanner, setPermissionBanner] = useState<string | null>(null);
+
+  const authUser: AuthenticatedUser | null = firebaseUser
+    ? {
+        userId: firebaseUser.uid,
+        fullName: firebaseUser.displayName || firebaseUser.email?.split('@')[0] || 'Clinician',
+        email: firebaseUser.email || '',
+        role: authRole,
+        organisationId: authRole === 'ED' ? 'ED-TRAUMA-01' : 'EMS-UNIT-04',
+        staffId: firebaseUser.uid.slice(0, 8).toUpperCase(),
+        status: 'Active',
+      }
+    : demoUser
+    ? {
+        userId: demoUser.uid,
+        fullName: demoUser.displayName,
+        email: demoUser.email,
+        role: authRole,
+        organisationId: authRole === 'ED' ? 'ED-DEMO-01' : 'EMS-DEMO-04',
+        staffId: authRole === 'ED' ? 'DEMO-ED' : 'DEMO-EMS',
+        status: 'Active',
+      }
+    : null;
+  const authChecking = false;
 
   const [scannedQrRoute, setScannedQrRoute] = useState<string>(() =>
     parseScannedRouteFromLocation()
@@ -172,35 +193,11 @@ export function App() {
     return () => unsub();
   }, [loadRecords]);
 
-  // Check authenticated session on mount & enforce role-based route protection
+  // Sync viewMode with selected role from the unified AuthScreen
   useEffect(() => {
-    let active = true;
-    fetchCurrentSession()
-      .then((snap) => {
-        if (!active) return;
-        setAuthUser(snap.user);
-        setNeedsReverification(snap.needsReverification);
-        if (snap.user) {
-          const check = resolveAuthorizedRoute(
-            snap.user.role,
-            typeof window !== 'undefined' ? window.location.hash : ''
-          );
-          setViewMode(check.authorizedView);
-          if (check.permissionDeniedMessage) {
-            setPermissionBanner(check.permissionDeniedMessage);
-          }
-          if (typeof window !== 'undefined' && !window.location.hash.startsWith('#/handover')) {
-            window.location.hash = check.redirectHash;
-          }
-        }
-      })
-      .finally(() => {
-        if (active) setAuthChecking(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, []);
+    if (!authUser) return;
+    setViewMode(authUser.role === 'ED' ? 'hospital' : 'paramedic');
+  }, [authUser?.role]);
 
   // Enforce role-based route protection on hashchange
   useEffect(() => {
@@ -225,17 +222,13 @@ export function App() {
     return () => window.removeEventListener('hashchange', onHashGuard);
   }, [authUser]);
 
-  // Sliding session renewal & re-verification when coming back online
+  // Sliding session renewal (legacy no-op safeguard when using Firebase/Demo auth)
   useEffect(() => {
     if (!authUser) return;
     const interval = setInterval(() => {
       if (typeof navigator !== 'undefined' && !navigator.onLine) return;
       void refreshActiveSession().then((snap) => {
-        if (!snap.user) {
-          setAuthUser(null);
-          setNeedsReverification(false);
-        } else {
-          setAuthUser(snap.user);
+        if (snap.user) {
           setNeedsReverification(snap.needsReverification);
         }
       });
@@ -247,11 +240,7 @@ export function App() {
   useEffect(() => {
     const handleOnline = () => {
       void refreshActiveSession().then((snap) => {
-        if (!snap.user) {
-          setAuthUser(null);
-          setNeedsReverification(false);
-        } else {
-          setAuthUser(snap.user);
+        if (snap.user) {
           setNeedsReverification(snap.needsReverification);
         }
       });
@@ -417,8 +406,8 @@ export function App() {
   };
 
   const handleLogout = async () => {
-    await signOutSession();
-    setAuthUser(null);
+    await signOutSession().catch(() => undefined);
+    await firebaseLogout();
     setNeedsReverification(false);
     setPermissionBanner(null);
     if (typeof window !== 'undefined') {
@@ -429,32 +418,8 @@ export function App() {
   const activePatient = patients.find((p) => p.id === activePatientId) || patients[0] || null;
   const isHospital = authUser?.role === 'ED';
 
-  if (authChecking) {
-    return (
-      <div className="min-h-screen bg-slate-100 flex flex-col items-center justify-center text-slate-600">
-        <div className="w-8 h-8 border-2 border-teal-600 border-t-transparent rounded-full animate-spin mb-3" />
-        <p className="text-xs font-semibold">Verifying session...</p>
-      </div>
-    );
-  }
-
-  if (!authUser) {
-    return (
-      <SignInPage
-        onSignedIn={(user, _session, notice) => {
-          setAuthUser(user);
-          setNeedsReverification(false);
-          const targetView: ViewMode = user.role === 'ED' ? 'hospital' : 'paramedic';
-          setViewMode(targetView);
-          if (typeof window !== 'undefined') {
-            window.location.hash = user.role === 'ED' ? '#/ed' : '#/paramedic';
-          }
-          if (notice) {
-            setPermissionBanner(notice);
-          }
-        }}
-      />
-    );
+  if (authChecking || !authUser) {
+    return null;
   }
 
   if (scannedQrRoute) {

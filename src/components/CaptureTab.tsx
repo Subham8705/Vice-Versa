@@ -3927,10 +3927,15 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
         isVoiceListening={isListening}
         isVoiceTranscribing={isTranscribing}
         latestConfirmedSummary={
-          sealedSuccess
-            ? `${formatInterventionDisplay(sealedSuccess)}${
-                sealedSuccess.unit !== 'N/A' ? ` ${sealedSuccess.dose} ${sealedSuccess.unit}` : ''
-              }${sealedSuccess.route !== 'N/A' ? ` ${sealedSuccess.route}` : ''}`
+          sealedSuccess && sealedSuccess.length > 0
+            ? sealedSuccess
+                .map(
+                  (rec) =>
+                    `${formatInterventionDisplay(rec)}${
+                      rec.unit !== 'N/A' ? ` ${rec.dose} ${rec.unit}` : ''
+                    }${rec.route !== 'N/A' ? ` ${rec.route}` : ''}`
+                )
+                .join('; ')
             : undefined
         }
       />
