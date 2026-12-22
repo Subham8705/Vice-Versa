@@ -66,6 +66,7 @@ import {
 import { useNetworkStatus } from '../lib/useNetworkStatus';
 import { DraftClinicalNoteCard } from './DraftClinicalNoteCard';
 import { PatientQRModal } from './PatientQRModal';
+import { AcousticTxPanel } from './AcousticTxPanel';
 
 const QUICK_TEMPLATES = [
   {
@@ -1468,6 +1469,24 @@ export const CaptureTab: React.FC<CaptureTabProps> = ({
           </div>
         )}
       </div>
+
+      {/* TX-ONLY ACOUSTIC RADIO MODEM */}
+      <AcousticTxPanel
+        liveNoteText={inputText}
+        onLiveNoteTextChange={setInputText}
+        onToggleVoiceMic={() => {
+          void toggleListening();
+        }}
+        isVoiceListening={isListening}
+        isVoiceTranscribing={isTranscribing}
+        latestConfirmedSummary={
+          sealedSuccess
+            ? `${formatInterventionDisplay(sealedSuccess)}${
+                sealedSuccess.unit !== 'N/A' ? ` ${sealedSuccess.dose} ${sealedSuccess.unit}` : ''
+              }${sealedSuccess.route !== 'N/A' ? ` ${sealedSuccess.route}` : ''}`
+            : undefined
+        }
+      />
 
       {qrModalState && (
         <PatientQRModal

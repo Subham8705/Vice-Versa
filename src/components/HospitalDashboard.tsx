@@ -77,8 +77,7 @@ import { HandoverDocumentView } from './HandoverDocumentView';
 import { sortRecordsByHLC } from '../lib/hlc';
 import { EDQRScannerPanel } from './EDQRScannerPanel';
 import { DeviceAuthorizationNotice } from './DeviceAuthorizationNotice';
-import { AcousticHandoverPanel } from './AcousticHandoverPanel';
-import { LoraTelemetrySimulatorPanel } from './LoraTelemetrySimulatorPanel';
+import { AcousticRxPanel } from './AcousticRxPanel';
 
 interface HandoverExportMenuProps {
   id: string;
@@ -1268,18 +1267,9 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
           />
         </section>
 
-        {/* REAL ACOUSTIC MODEM (GGWAVE) + SIMULATED LoRa TELEMETRY */}
-        <section className="grid grid-cols-1 xl:grid-cols-2 gap-4 print:hidden">
-          <AcousticHandoverPanel
-            role="ed"
-            theme="dark"
-            onAlertReceivedInED={async () => {
-              const updated = await getHospitalIncomingEncounters();
-              setIncomingEncounters(updated);
-              await refreshRecords();
-            }}
-          />
-          <LoraTelemetrySimulatorPanel theme="dark" />
+        {/* REAL ACOUSTIC MODEM (GGWAVE) RX ONLY */}
+        <section className="print:hidden">
+          <AcousticRxPanel />
         </section>
 
         {/* Modal to Review & Accept Incoming Full Record Handover */}
