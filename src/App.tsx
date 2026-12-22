@@ -52,19 +52,24 @@ import {
 } from './lib/fhir';
 import { sortRecordsByHLC } from './lib/hlc';
 import { initNERPipeline } from './lib/ner';
+import { ensureBrandDbSeeded } from './codebook/brandDb';
+
+ensureBrandDbSeeded().catch((err) => {
+  console.error('Failed to seed offline brand index:', err);
+});
 
 function parseScannedRouteFromLocation(): string {
-  if (typeof window === 'undefined') return '';
+  if (typeof window === "undefined") return "";
   const combined = `${window.location.pathname}${window.location.hash}`;
   if (
-    combined.includes('/#/handover/') ||
-    combined.includes('/#/emergency-record/') ||
-    window.location.pathname.startsWith('/handover/') ||
-    window.location.pathname.startsWith('/emergency-record/')
+    combined.includes("/#/handover/") ||
+    combined.includes("/#/emergency-record/") ||
+    window.location.pathname.startsWith("/handover/") ||
+    window.location.pathname.startsWith("/emergency-record/")
   ) {
     return combined;
   }
-  return '';
+  return "";
 }
 
 export function App() {
@@ -96,10 +101,10 @@ export function App() {
   const authChecking = false;
 
   const [scannedQrRoute, setScannedQrRoute] = useState<string>(() =>
-    parseScannedRouteFromLocation()
+    parseScannedRouteFromLocation(),
   );
-  const [viewMode, setViewMode] = useState<ViewMode>('paramedic');
-  const [activeTab, setActiveTab] = useState<TabType>('capture');
+  const [viewMode, setViewMode] = useState<ViewMode>("paramedic");
+  const [activeTab, setActiveTab] = useState<TabType>("capture");
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [sidebarToast, setSidebarToast] = useState<string | null>(null);
   const [patients, setPatients] = useState<PatientEncounter[]>([]);
@@ -138,7 +143,8 @@ export function App() {
   }, [activePatientId]);
 
   // Hospital ED View incoming alert state: strictly empty on initial mount
-  const [incomingAlert, setIncomingAlert] = useState<AmbulanceTelemetryEvent | null>(null);
+  const [incomingAlert, setIncomingAlert] =
+    useState<AmbulanceTelemetryEvent | null>(null);
   const [hasUnreadAlert, setHasUnreadAlert] = useState(false);
 
   // Load persisted patients and active patient's HLC-ordered entries from Dexie IndexedDB
@@ -165,7 +171,7 @@ export function App() {
       setPatientEntryCounts(counts);
       setRecords(patientEntries);
     } catch (err) {
-      console.error('Failed to load records from IndexedDB:', err);
+      console.error("Failed to load records from IndexedDB:", err);
     } finally {
       if (seq === loadSeqRef.current) {
         setIsLoading(false);
@@ -261,11 +267,11 @@ export function App() {
     const syncRoute = () => {
       setScannedQrRoute(parseScannedRouteFromLocation());
     };
-    window.addEventListener('hashchange', syncRoute);
-    window.addEventListener('popstate', syncRoute);
+    window.addEventListener("hashchange", syncRoute);
+    window.addEventListener("popstate", syncRoute);
     return () => {
-      window.removeEventListener('hashchange', syncRoute);
-      window.removeEventListener('popstate', syncRoute);
+      window.removeEventListener("hashchange", syncRoute);
+      window.removeEventListener("popstate", syncRoute);
     };
   }, []);
 
@@ -275,11 +281,11 @@ export function App() {
       document.body.classList.add('ed-dark-mode');
       setHasUnreadAlert(false);
     } else {
-      document.body.classList.remove('ed-dark-mode');
+      document.body.classList.remove("ed-dark-mode");
     }
 
     return () => {
-      document.body.classList.remove('ed-dark-mode');
+      document.body.classList.remove("ed-dark-mode");
     };
   }, [authUser?.role]);
 
@@ -383,9 +389,13 @@ export function App() {
   const handleSelectViewMode = (mode: ViewMode) => {
     setViewMode(mode);
     setIsSidebarOpen(false);
-    setScannedQrRoute('');
-    if (typeof window !== 'undefined' && (window.location.hash.startsWith('#/handover') || window.location.hash.startsWith('#/emergency-record'))) {
-      window.history.replaceState(null, '', window.location.pathname || '/');
+    setScannedQrRoute("");
+    if (
+      typeof window !== "undefined" &&
+      (window.location.hash.startsWith("#/handover") ||
+        window.location.hash.startsWith("#/emergency-record"))
+    ) {
+      window.history.replaceState(null, "", window.location.pathname || "/");
     }
   };
 
@@ -398,10 +408,10 @@ export function App() {
     if (records.length === 0) return;
     try {
       await navigator.clipboard.writeText(formatRunSheetSummary(records));
-      setSidebarToast('Handover summary copied to clipboard');
+      setSidebarToast("Handover summary copied to clipboard");
       setTimeout(() => setSidebarToast(null), 2600);
     } catch (err) {
-      console.error('Clipboard copy failed:', err);
+      console.error("Clipboard copy failed:", err);
     }
   };
 
@@ -446,7 +456,7 @@ export function App() {
     return (
       <ScannedHandoverPage
         scanInput={scannedQrRoute}
-        onReturnToApp={() => handleSelectViewMode('hospital')}
+        onReturnToApp={() => handleSelectViewMode("hospital")}
       />
     );
   }
@@ -455,8 +465,8 @@ export function App() {
     <div
       className={`min-h-screen flex flex-col font-sans transition-colors duration-300 ${
         isHospital
-          ? 'bg-[#06090F] text-slate-100 telemetry-grid selection:bg-teal-900/80 selection:text-teal-100'
-          : 'clinical-canvas text-slate-900 selection:bg-teal-100 selection:text-teal-950'
+          ? "bg-[#06090F] text-slate-100 telemetry-grid selection:bg-teal-900/80 selection:text-teal-100"
+          : "clinical-canvas text-slate-900 selection:bg-teal-100 selection:text-teal-950"
       }`}
     >
       {/* Top Header with Authenticated User, Role Badge & Logout */}
@@ -497,6 +507,7 @@ export function App() {
         /* HOSPITAL ED CLINICAL MONITOR VIEW */
         <main className="flex-1 w-full">
           <HospitalDashboard
+            onSwitchToParamedic={() => handleSelectViewMode("paramedic")}
             incomingAlert={incomingAlert}
             onAcknowledgeAlert={handleAcknowledgeAlert}
             authenticatedUser={authUser}
@@ -616,7 +627,9 @@ export function App() {
             {isLoading ? (
               <div className="flex flex-col items-center justify-center py-24 text-slate-500">
                 <div className="w-8 h-8 border-2 border-teal-600 border-t-transparent rounded-full animate-spin mb-3" />
-                <p className="text-xs font-semibold tracking-wide text-slate-600">Opening patient chart...</p>
+                <p className="text-xs font-semibold tracking-wide text-slate-600">
+                  Opening patient chart...
+                </p>
               </div>
             ) : (
               <>

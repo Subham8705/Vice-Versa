@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef } from "react";
 import {
   Activity,
   Archive,
@@ -20,7 +20,7 @@ import {
   UserRound,
   HeartPulse,
   X,
-} from 'lucide-react';
+} from "lucide-react";
 import type {
   AuthenticatedClinician,
   ConfirmedRecord,
@@ -30,24 +30,24 @@ import type {
   PatientClinicalProfile,
   PatientEncounter,
   UnifiedClinicalHandoverRecord,
-} from '../lib/types';
+} from "../lib/types";
 import {
   formatInterventionDisplay,
   formatTimeHHMM,
   formatTimeHHMMSS,
   displayOrUnknown,
   exportEhrAbdmFhirRecord,
-} from '../lib/fhir';
+} from "../lib/fhir";
 import {
   exportImistAmboPdf,
   formatImistAmboHandoverText,
-} from '../lib/handoverReport';
+} from "../lib/handoverReport";
 import {
   subscribeToHospitalFeed,
   subscribeToHandoverUpdates,
   acknowledgeEvent,
   createMockAmbulanceTransmission,
-} from '../lib/hospitalFeed';
+} from "../lib/hospitalFeed";
 import {
   acceptAndSaveHospitalRecord,
   acknowledgeIncomingEncounterInED,
@@ -78,6 +78,9 @@ import { sortRecordsByHLC } from '../lib/hlc';
 import { EDQRScannerPanel } from './EDQRScannerPanel';
 import { DeviceAuthorizationNotice } from './DeviceAuthorizationNotice';
 import { AcousticRxPanel } from './AcousticRxPanel';
+import { AcousticHandoverPanel } from './AcousticHandoverPanel';
+import { LoraTelemetrySimulatorPanel } from './LoraTelemetrySimulatorPanel';
+import { receiveAndSyncPacket } from '../codebook/bridge';
 
 interface HandoverExportMenuProps {
   id: string;
@@ -92,7 +95,7 @@ const HandoverExportMenu: React.FC<HandoverExportMenuProps> = ({
   records,
   patients,
   compact = false,
-  label = 'Export',
+  label = "Export",
 }) => {
   const [open, setOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
@@ -105,24 +108,24 @@ const HandoverExportMenu: React.FC<HandoverExportMenuProps> = ({
       }
     };
     const handleKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
+      if (e.key === "Escape") setOpen(false);
     };
-    document.addEventListener('mousedown', handleOutside);
-    window.addEventListener('keydown', handleKey);
+    document.addEventListener("mousedown", handleOutside);
+    window.addEventListener("keydown", handleKey);
     return () => {
-      document.removeEventListener('mousedown', handleOutside);
-      window.removeEventListener('keydown', handleKey);
+      document.removeEventListener("mousedown", handleOutside);
+      window.removeEventListener("keydown", handleKey);
     };
   }, [open]);
 
   const handleExportPdf = () => {
     setOpen(false);
-    exportImistAmboPdf(records, patients, 'Trauma Bay 1');
+    exportImistAmboPdf(records, patients, "Trauma Bay 1");
   };
 
   const handleExportFhir = () => {
     setOpen(false);
-    exportEhrAbdmFhirRecord(records, patients, 'Trauma Bay 1');
+    exportEhrAbdmFhirRecord(records, patients, "Trauma Bay 1");
   };
 
   return (
@@ -135,13 +138,17 @@ const HandoverExportMenu: React.FC<HandoverExportMenuProps> = ({
         onClick={() => setOpen((prev) => !prev)}
         className={
           compact
-            ? 'text-teal-300 hover:text-teal-200 hover:underline flex items-center gap-1 min-h-[28px] text-xs font-semibold cursor-pointer'
-            : 'px-3 py-1.5 text-xs font-semibold text-slate-200 hover:text-white bg-white/[0.06] hover:bg-white/[0.12] rounded-lg border border-white/[0.1] transition-all flex items-center gap-1.5 min-h-[34px] cursor-pointer'
+            ? "text-teal-300 hover:text-teal-200 hover:underline flex items-center gap-1 min-h-[28px] text-xs font-semibold cursor-pointer"
+            : "px-3 py-1.5 text-xs font-semibold text-slate-200 hover:text-white bg-white/[0.06] hover:bg-white/[0.12] rounded-lg border border-white/[0.1] transition-all flex items-center gap-1.5 min-h-[34px] cursor-pointer"
         }
       >
-        <Download className={compact ? 'w-3 h-3' : 'w-3.5 h-3.5 text-teal-400'} />
+        <Download
+          className={compact ? "w-3 h-3" : "w-3.5 h-3.5 text-teal-400"}
+        />
         <span>{label}</span>
-        <ChevronDown className={`w-3 h-3 transition-transform ${open ? 'rotate-180' : ''}`} />
+        <ChevronDown
+          className={`w-3 h-3 transition-transform ${open ? "rotate-180" : ""}`}
+        />
       </button>
 
       {open && (
@@ -244,11 +251,11 @@ export function groupRecordsByBatch(records: ConfirmedRecord[]): GroupedLogEntry
 }
 
 const DEFAULT_ED_ACTOR: AuthenticatedClinician = {
-  userId: 'ED-101',
-  displayName: 'Dr. Alan Reyes',
-  role: 'ED_PHYSICIAN',
+  userId: "ED-101",
+  displayName: "Dr. Alan Reyes",
+  role: "ED_PHYSICIAN",
   authenticatedAt: new Date().toISOString(),
-  sessionType: 'local-demo-auth',
+  sessionType: "local-demo-auth",
 };
 
 export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
@@ -295,20 +302,21 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
     try {
       const AudioCtx =
         window.AudioContext ||
-        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        (window as unknown as { webkitAudioContext: typeof AudioContext })
+          .webkitAudioContext;
       if (!AudioCtx) return;
       if (!audioContextRef.current) {
         audioContextRef.current = new AudioCtx();
       }
       const ctx = audioContextRef.current;
-      if (ctx.state === 'suspended') {
+      if (ctx.state === "suspended") {
         ctx.resume();
       }
 
       const now = ctx.currentTime;
       const osc1 = ctx.createOscillator();
       const gain1 = ctx.createGain();
-      osc1.type = 'sine';
+      osc1.type = "sine";
       osc1.frequency.setValueAtTime(880, now);
       osc1.frequency.setValueAtTime(1174, now + 0.12);
       gain1.gain.setValueAtTime(0.2, now);
@@ -347,7 +355,7 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
       setIncomingEncounters(incomingRows);
       setHospitalRecords(acceptedRows);
     } catch (e) {
-      console.warn('Failed to fetch records in ED board:', e);
+      console.warn("Failed to fetch records in ED board:", e);
     }
   };
 
@@ -379,7 +387,9 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
   }, [initialAlert]);
 
   useEffect(() => {
-    const pid = currentAlert?.handoverRecord?.patientId || currentAlert?.record?.patientId;
+    const pid =
+      currentAlert?.handoverRecord?.patientId ||
+      currentAlert?.record?.patientId;
     if (currentAlert?.handoverRecord) {
       setAlertClinicalProfile(currentAlert.handoverRecord.clinicalProfile);
       return;
@@ -507,7 +517,7 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
   };
 
   const handleReconcileScannedHandover = async (
-    scannedHandover: UnifiedClinicalHandoverRecord
+    scannedHandover: UnifiedClinicalHandoverRecord,
   ): Promise<UnifiedClinicalHandoverRecord | null> => {
     const actorLabel = `${DEFAULT_ED_ACTOR.displayName} · Trauma Bay 1`;
     const accepted = await acceptAndSaveHospitalRecord(scannedHandover, actorLabel);
@@ -526,23 +536,44 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
     return accepted;
   };
 
-  const handleCopySummary = async (targetRecords: ConfirmedRecord[], feedbackKey: string) => {
-    const summaryText = formatImistAmboHandoverText(targetRecords, patients, 'Trauma Bay 1');
+  const handleCopySummary = async (
+    targetRecords: ConfirmedRecord[],
+    feedbackKey: string,
+  ) => {
+    const summaryText = formatImistAmboHandoverText(
+      targetRecords,
+      patients,
+      "Trauma Bay 1",
+    );
     try {
       await navigator.clipboard.writeText(summaryText);
       setCopiedId(feedbackKey);
-      setTimeout(() => setCopiedId((prev) => (prev === feedbackKey ? null : prev)), 2500);
+      setTimeout(
+        () => setCopiedId((prev) => (prev === feedbackKey ? null : prev)),
+        2500,
+      );
     } catch {
       // ignore
     }
   };
 
-  const handleSimulate = (type: 'seizure' | 'anaphylaxis' | 'cardiac_arrest' | 'cpr') => {
+  const handleSimulate = (
+    type: "seizure" | "anaphylaxis" | "cardiac_arrest" | "cpr",
+  ) => {
     const event = createMockAmbulanceTransmission(type);
     setCurrentAlert(event);
     setIsFlashing(true);
     playAlertSound();
     refreshRecords();
+  };
+
+  const handleDecryptTier1 = async () => {
+    try {
+      const rec = await receiveAndSyncPacket();
+      console.log("Decrypted ED Tier 1 Record:", rec);
+    } catch (err) {
+      console.error("Tier 1 decrypt failed:", err);
+    }
   };
 
   return (
@@ -565,8 +596,17 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                 </span>
               </div>
               <div className="text-[11px] text-slate-400 font-mono tabular-nums mt-0.5">
-                {currentTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })} ·{' '}
-                {currentTime.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' })}
+                {currentTime.toLocaleTimeString([], {
+                  hour: "2-digit",
+                  minute: "2-digit",
+                  second: "2-digit",
+                })}{" "}
+                ·{" "}
+                {currentTime.toLocaleDateString([], {
+                  month: "short",
+                  day: "numeric",
+                  year: "numeric",
+                })}
               </div>
             </div>
           </div>
@@ -580,15 +620,21 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                 soundEnabledRef.current = next;
                 if (next) playAlertSound();
               }}
-              title={soundEnabled ? 'Alert Chime On' : 'Alert Chime Muted'}
+              title={soundEnabled ? "Alert Chime On" : "Alert Chime Muted"}
               className={`px-2.5 sm:px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-all border min-h-[36px] active:scale-95 ${
                 soundEnabled
-                  ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
-                  : 'bg-white/[0.04] text-slate-400 border-white/[0.08] hover:text-slate-200'
+                  ? "bg-amber-500/15 text-amber-300 border-amber-500/40"
+                  : "bg-white/[0.04] text-slate-400 border-white/[0.08] hover:text-slate-200"
               }`}
             >
-              {soundEnabled ? <Bell className="w-3.5 h-3.5 text-amber-400" /> : <BellOff className="w-3.5 h-3.5" />}
-              <span className="hidden sm:inline">{soundEnabled ? 'Chime On' : 'Muted'}</span>
+              {soundEnabled ? (
+                <Bell className="w-3.5 h-3.5 text-amber-400" />
+              ) : (
+                <BellOff className="w-3.5 h-3.5" />
+              )}
+              <span className="hidden sm:inline">
+                {soundEnabled ? "Chime On" : "Muted"}
+              </span>
             </button>
 
             {/* Refresh */}
@@ -598,6 +644,16 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
               title="Refresh Handover Board"
             >
               <RefreshCw className="w-4 h-4" />
+            </button>
+
+            {/* Decrypt Latest Tier 1 Packet */}
+            <button
+              id="btn-decrypt-tier1"
+              onClick={handleDecryptTier1}
+              className="px-3 py-1.5 rounded-xl text-xs font-bold bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25 border border-emerald-500/40 transition-all min-h-[36px] active:scale-95"
+              title="Decrypt latest encrypted Tier 1 packet"
+            >
+              Decrypt Tier 1
             </button>
 
             {/* Discreet Sample Handover Overflow Menu (Hidden clutter) */}
@@ -620,7 +676,7 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                   <button
                     id="simulate-cpr-btn"
                     onClick={() => {
-                      handleSimulate('cpr');
+                      handleSimulate("cpr");
                       setShowSampleMenu(false);
                     }}
                     className="w-full text-left px-2.5 py-2 text-xs font-semibold rounded-xl hover:bg-cyan-500/15 text-cyan-300 transition-all flex items-center gap-2"
@@ -631,7 +687,7 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                   <button
                     id="simulate-midazolam-btn"
                     onClick={() => {
-                      handleSimulate('seizure');
+                      handleSimulate("seizure");
                       setShowSampleMenu(false);
                     }}
                     className="w-full text-left px-2.5 py-2 text-xs font-semibold rounded-xl hover:bg-teal-500/15 text-teal-300 transition-all flex items-center gap-2"
@@ -642,7 +698,7 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                   <button
                     id="simulate-anaphylaxis-btn"
                     onClick={() => {
-                      handleSimulate('anaphylaxis');
+                      handleSimulate("anaphylaxis");
                       setShowSampleMenu(false);
                     }}
                     className="w-full text-left px-2.5 py-2 text-xs font-semibold rounded-xl hover:bg-amber-500/15 text-amber-300 transition-all flex items-center gap-2"
@@ -653,7 +709,7 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                   <button
                     id="simulate-cardiac-btn"
                     onClick={() => {
-                      handleSimulate('cardiac_arrest');
+                      handleSimulate("cardiac_arrest");
                       setShowSampleMenu(false);
                     }}
                     className="w-full text-left px-2.5 py-2 text-xs font-semibold rounded-xl hover:bg-rose-500/15 text-rose-300 transition-all flex items-center gap-2"
@@ -676,16 +732,16 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
             id="incoming-ambulance-card"
             className={`rounded-3xl transition-all duration-300 overflow-hidden relative select-text print:hidden ${
               isFlashing
-                ? 'ed-panel border-2 animate-hospital-beacon'
-                : 'ed-panel border border-white/[0.1]'
+                ? "ed-panel border-2 animate-hospital-beacon"
+                : "ed-panel border border-white/[0.1]"
             }`}
           >
             {/* Priority Handover Banner */}
             <div
               className={`px-4 sm:px-7 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b select-text ${
                 isFlashing
-                  ? 'bg-gradient-to-r from-amber-500/15 via-rose-500/10 to-transparent border-amber-500/30 text-amber-200'
-                  : 'bg-white/[0.03] border-white/[0.08] text-slate-200'
+                  ? "bg-gradient-to-r from-amber-500/15 via-rose-500/10 to-transparent border-amber-500/30 text-amber-200"
+                  : "bg-white/[0.03] border-white/[0.08] text-slate-200"
               }`}
             >
               <div className="flex items-center gap-2.5 sm:gap-3 flex-wrap select-text">
@@ -695,14 +751,18 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                   )}
                   <span
                     className={`relative inline-flex rounded-full h-3 w-3 ${
-                      isFlashing ? 'bg-amber-400' : 'bg-emerald-400'
+                      isFlashing ? "bg-amber-400" : "bg-emerald-400"
                     }`}
                   />
                 </span>
                 <div className="flex items-center gap-2 select-text">
-                  <ShieldAlert className={`w-5 h-5 ${isFlashing ? 'text-amber-400' : 'text-teal-400'}`} />
+                  <ShieldAlert
+                    className={`w-5 h-5 ${isFlashing ? "text-amber-400" : "text-teal-400"}`}
+                  />
                   <h2 className="font-display text-sm sm:text-base font-bold tracking-wide uppercase select-text">
-                    {isFlashing ? 'Incoming EMS Handover' : 'EMS Handover Received'}
+                    {isFlashing
+                      ? "Incoming EMS Handover"
+                      : "EMS Handover Received"}
                   </h2>
                 </div>
                 {activeAlertRecords.length > 1 && (
@@ -719,7 +779,7 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
 
               <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 sm:gap-3">
                 <span className="font-mono text-xs text-slate-300 tabular-nums select-text">
-                  Received:{' '}
+                  Received:{" "}
                   <span className="text-amber-300 font-bold select-text">
                     {formatTimeHHMMSS(currentAlert.receivedAt)}
                   </span>
@@ -744,7 +804,9 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                     Responding Unit
                   </span>
                   <div className="flex items-center gap-2 flex-wrap">
-                    <span className="text-teal-300 font-bold text-sm select-text">MEDIC-04 · ALS</span>
+                    <span className="text-teal-300 font-bold text-sm select-text">
+                      MEDIC-04 · ALS
+                    </span>
                     {activeAlertRecord.patientLabel && (
                       <span className="text-[10px] font-bold bg-white/[0.08] text-slate-200 px-2 py-0.5 rounded-full border border-white/[0.12]">
                         {activeAlertRecord.patientLabel}
@@ -939,7 +1001,7 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                     {activeAlertRecord.rawText ||
                       (activeAlertRecord.isProcedure
                         ? `Procedure: ${activeAlertRecord.procedureName || activeAlertRecord.drug}`
-                        : `Administered${activeAlertRecord.unit !== 'N/A' ? ` ${activeAlertRecord.dose} ${activeAlertRecord.unit}` : ''} ${activeAlertRecord.drug}${activeAlertRecord.route !== 'N/A' ? ` via ${activeAlertRecord.route}` : ''} for ${activeAlertRecord.reason}`)}
+                        : `Administered${activeAlertRecord.unit !== "N/A" ? ` ${activeAlertRecord.dose} ${activeAlertRecord.unit}` : ""} ${activeAlertRecord.drug}${activeAlertRecord.route !== "N/A" ? ` via ${activeAlertRecord.route}` : ""} for ${activeAlertRecord.reason}`)}
                     "
                   </p>
                 </div>
@@ -970,41 +1032,59 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                       </span>
                     </div>
                     <span className="text-[11px] font-mono text-slate-300">
-                      {alertClinicalProfile.patientId} · {alertClinicalProfile.emergency.incidentId}
+                      {alertClinicalProfile.patientId} ·{" "}
+                      {alertClinicalProfile.emergency.incidentId}
                     </span>
                   </div>
 
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
                     <div>
-                      <span className="text-slate-500 block text-[10px] uppercase">Patient</span>
+                      <span className="text-slate-500 block text-[10px] uppercase">
+                        Patient
+                      </span>
                       <span className="font-bold text-slate-100">
                         {displayOrUnknown(
                           alertClinicalProfile.identification.fullName,
-                          alertClinicalProfile.identification.identificationStatus === 'Unidentified'
-                            ? 'Unknown (Unidentified)'
-                            : 'Unknown'
+                          alertClinicalProfile.identification
+                            .identificationStatus === "Unidentified"
+                            ? "Unknown (Unidentified)"
+                            : "Unknown",
                         )}
                       </span>
                     </div>
                     <div>
-                      <span className="text-slate-500 block text-[10px] uppercase">Age / Sex</span>
+                      <span className="text-slate-500 block text-[10px] uppercase">
+                        Age / Sex
+                      </span>
                       <span className="font-semibold text-slate-200">
                         {alertClinicalProfile.identification.age !== null
                           ? `${alertClinicalProfile.identification.age} ${alertClinicalProfile.identification.ageUnit}`
-                          : 'Unknown'}{' '}
-                        · {displayOrUnknown(alertClinicalProfile.identification.gender, 'Unknown')}
+                          : "Unknown"}{" "}
+                        ·{" "}
+                        {displayOrUnknown(
+                          alertClinicalProfile.identification.gender,
+                          "Unknown",
+                        )}
                       </span>
                     </div>
                     <div>
-                      <span className="text-slate-500 block text-[10px] uppercase">Chief Complaint</span>
+                      <span className="text-slate-500 block text-[10px] uppercase">
+                        Chief Complaint
+                      </span>
                       <span className="font-semibold text-amber-200">
-                        {displayOrUnknown(alertClinicalProfile.emergency.chiefComplaint)}
+                        {displayOrUnknown(
+                          alertClinicalProfile.emergency.chiefComplaint,
+                        )}
                       </span>
                     </div>
                     <div>
-                      <span className="text-slate-500 block text-[10px] uppercase">Known Allergies</span>
+                      <span className="text-slate-500 block text-[10px] uppercase">
+                        Known Allergies
+                      </span>
                       <span className="font-semibold text-rose-300">
-                        {displayOrUnknown(alertClinicalProfile.medicalHistory.knownAllergies)}
+                        {displayOrUnknown(
+                          alertClinicalProfile.medicalHistory.knownAllergies,
+                        )}
                       </span>
                     </div>
                   </div>
@@ -1012,13 +1092,19 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                   {alertClinicalProfile.vitals.length > 0 ? (
                     <div className="pt-2 border-t border-white/[0.07] flex flex-wrap items-center gap-2 text-xs text-slate-200">
                       <HeartPulse className="w-3.5 h-3.5 text-rose-400" />
-                      <span className="font-bold text-slate-300">Latest Vitals:</span>
+                      <span className="font-bold text-slate-300">
+                        Latest Vitals:
+                      </span>
                       <span className="font-mono">
-                        BP {alertClinicalProfile.vitals[0].bloodPressureSystolic ?? '--'}/
-                        {alertClinicalProfile.vitals[0].bloodPressureDiastolic ?? '--'} · HR{' '}
-                        {alertClinicalProfile.vitals[0].heartRate ?? '--'} · SpO2{' '}
-                        {alertClinicalProfile.vitals[0].spo2 ?? '--'}% · GCS{' '}
-                        {alertClinicalProfile.vitals[0].gcs ?? '--'}
+                        BP{" "}
+                        {alertClinicalProfile.vitals[0].bloodPressureSystolic ??
+                          "--"}
+                        /
+                        {alertClinicalProfile.vitals[0]
+                          .bloodPressureDiastolic ?? "--"}{" "}
+                        · HR {alertClinicalProfile.vitals[0].heartRate ?? "--"}{" "}
+                        · SpO2 {alertClinicalProfile.vitals[0].spo2 ?? "--"}% ·
+                        GCS {alertClinicalProfile.vitals[0].gcs ?? "--"}
                       </span>
                     </div>
                   ) : (
@@ -1033,7 +1119,7 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
               <div className="border border-white/[0.08] rounded-2xl bg-black/40 select-text">
                 <div
                   className={`bg-white/[0.03] px-4 py-3 ${
-                    showDetails ? 'rounded-t-2xl' : 'rounded-2xl'
+                    showDetails ? "rounded-t-2xl" : "rounded-2xl"
                   } flex items-center justify-between flex-wrap gap-2 select-text`}
                 >
                   <div className="flex items-center gap-2 select-text">
@@ -1049,7 +1135,7 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                       className="px-3 py-1.5 text-xs font-semibold text-slate-200 hover:text-white bg-white/[0.06] hover:bg-white/[0.12] rounded-lg border border-white/[0.1] transition-all flex items-center gap-1.5 min-h-[34px]"
                     >
                       <Eye className="w-3.5 h-3.5 text-teal-400" />
-                      {showDetails ? 'Hide Summary' : 'View Summary'}
+                      {showDetails ? "Hide Summary" : "View Summary"}
                     </button>
                   </div>
                 </div>
@@ -1057,13 +1143,11 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                 {showDetails && (
                   <div className="p-4 border-t border-white/[0.07] bg-[#04070D] rounded-b-2xl grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs text-slate-300 select-text">
                     <div>
-                      <span className="text-slate-500 block text-[11px]">Unit & Crew</span>
-                      <span className="font-semibold text-slate-100">MEDIC-04 · ALS Rescue</span>
-                    </div>
-                    <div>
-                      <span className="text-slate-500 block text-[11px]">Administration Time</span>
-                      <span className="font-semibold text-slate-100 tabular-nums">
-                        {new Date(activeAlertRecord.administeredAt).toLocaleString()}
+                      <span className="text-slate-500 block text-[11px]">
+                        Unit & Crew
+                      </span>
+                      <span className="font-semibold text-slate-100">
+                        MEDIC-04 · ALS Rescue
                       </span>
                     </div>
                     {activeAlertRecords.length > 1 ? (
@@ -1126,7 +1210,8 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                 Trauma Bay 1 Ready
               </h3>
               <p className="text-xs sm:text-sm text-slate-400 max-w-md mx-auto mt-1.5 leading-relaxed select-text">
-                Treatments logged by inbound paramedic crews will appear here automatically prior to ambulance arrival.
+                Treatments logged by inbound paramedic crews will appear here
+                automatically prior to ambulance arrival.
               </p>
             </div>
             <div className="pt-1 flex items-center justify-center">
@@ -1472,11 +1557,12 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                   RECEIVED STRUCTURED HANDOVERS
                 </h3>
                 <p className="text-xs text-slate-400">
-                  Review incoming paramedic handovers and complete Accept &amp; Reconcile.
+                  Review incoming paramedic handovers and complete Accept &amp;
+                  Reconcile.
                 </p>
               </div>
               <span className="text-xs bg-teal-500/15 text-teal-300 font-bold tabular-nums px-2.5 py-0.5 rounded-full border border-teal-500/30">
-                {handovers.length} Handover{handovers.length === 1 ? '' : 's'}
+                {handovers.length} Handover{handovers.length === 1 ? "" : "s"}
               </span>
             </div>
 
@@ -1499,9 +1585,10 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                         <span className="text-sm font-bold text-slate-100">
                           {displayOrUnknown(
                             h.clinicalProfile.identification.fullName,
-                            h.clinicalProfile.identification.identificationStatus === 'Unidentified'
-                              ? 'Unknown (Unidentified)'
-                              : 'Unknown'
+                            h.clinicalProfile.identification
+                              .identificationStatus === "Unidentified"
+                              ? "Unknown (Unidentified)"
+                              : "Unknown",
                           )}
                         </span>
                         {isReconciled ? (
@@ -1517,16 +1604,24 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
 
                       <div className="text-xs text-slate-400 flex flex-wrap gap-x-4 gap-y-1">
                         <span>
-                          Chief Complaint:{' '}
+                          Chief Complaint:{" "}
                           <strong className="text-slate-200">
-                            {displayOrUnknown(h.clinicalProfile.emergency.chiefComplaint)}
+                            {displayOrUnknown(
+                              h.clinicalProfile.emergency.chiefComplaint,
+                            )}
                           </strong>
                         </span>
                         <span>
-                          Vitals: <strong className="text-slate-200">{h.clinicalProfile.vitals.length}</strong>
+                          Vitals:{" "}
+                          <strong className="text-slate-200">
+                            {h.clinicalProfile.vitals.length}
+                          </strong>
                         </span>
                         <span>
-                          Treatments: <strong className="text-slate-200">{h.verifiedRecords.length}</strong>
+                          Treatments:{" "}
+                          <strong className="text-slate-200">
+                            {h.verifiedRecords.length}
+                          </strong>
                         </span>
                       </div>
                     </div>
@@ -1701,7 +1796,8 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                 </span>
               </div>
               <p className="text-xs sm:text-sm text-slate-400 mt-0.5 select-text">
-                Prehospital medications and interventions reported by responding EMS crews.
+                Prehospital medications and interventions reported by responding
+                EMS crews.
               </p>
             </div>
 
@@ -1710,13 +1806,19 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                 <button
                   id="btn-copy-log"
                   type="button"
-                  onClick={() => handleCopySummary(exportableRecords, 'log')}
+                  onClick={() => handleCopySummary(exportableRecords, "log")}
                   className="px-3 py-1.5 text-xs font-semibold text-slate-200 hover:text-white bg-white/[0.06] hover:bg-white/[0.12] rounded-lg border border-white/[0.1] transition-all flex items-center gap-1.5 min-h-[34px]"
                 >
                   <Copy className="w-3.5 h-3.5 text-teal-400" />
-                  <span>{copiedId === 'log' ? 'Copied!' : 'Copy Handover'}</span>
+                  <span>
+                    {copiedId === "log" ? "Copied!" : "Copy Handover"}
+                  </span>
                 </button>
-                <HandoverExportMenu id="btn-export-log" records={exportableRecords} patients={patients} />
+                <HandoverExportMenu
+                  id="btn-export-log"
+                  records={exportableRecords}
+                  patients={patients}
+                />
               </div>
             )}
           </div>
@@ -1747,8 +1849,8 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                     data-group-id={group.captureGroupId || group.groupKey}
                     className={`bg-black/40 border rounded-2xl p-4 sm:p-5 transition-all select-text ${
                       isSelected
-                        ? 'border-teal-400/60 ring-1 ring-teal-500/30 bg-teal-950/20'
-                        : 'border-white/[0.08] hover:border-white/[0.16]'
+                        ? "border-teal-400/60 ring-1 ring-teal-500/30 bg-teal-950/20"
+                        : "border-white/[0.08] hover:border-white/[0.16]"
                     }`}
                   >
                     <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 select-text">
@@ -1879,7 +1981,7 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                           }
                           className="px-3 py-1 text-xs font-semibold text-slate-200 hover:text-white bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.1] rounded-xl transition-all min-h-[34px]"
                         >
-                          {isSelected ? 'Close' : 'Details'}
+                          {isSelected ? "Close" : "Details"}
                         </button>
                       </div>
                     </div>
@@ -1971,15 +2073,6 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({
                                   </span>
                                 </div>
                               ))}
-                            </div>
-                          )}
-
-                          {combinedDetails && (
-                            <div className="pt-1.5 border-t border-white/[0.06]">
-                              <span className="text-teal-400 block text-[11px]">
-                                Other Details / Patient Response
-                              </span>
-                              <span className="text-slate-100 select-text">{combinedDetails}</span>
                             </div>
                           )}
                         </div>

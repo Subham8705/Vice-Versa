@@ -1,4 +1,5 @@
 import React, { useEffect, useRef } from 'react';
+import { sendTier1Packet } from '../codebook/bridge';
 import {
   CheckCircle2,
   Clock,
@@ -29,13 +30,13 @@ import type {
 } from '../lib/patientSectionParser';
 import { formatTimeHHMM } from '../lib/fhir';
 
-const COMPACT_UNITS: MedUnit[] = ['mg', 'mcg', 'ml', 'g', 'L/min', 'J'];
+const COMPACT_UNITS: MedUnit[] = ["mg", "mcg", "ml", "g", "L/min", "J"];
 const QUICK_ROUTE_CHIPS: { value: MedRoute; label: string }[] = [
-  { value: 'IV', label: 'IV' },
-  { value: 'IM', label: 'IM' },
-  { value: 'oral', label: 'Oral' },
-  { value: 'intranasal', label: 'Intranasal' },
-  { value: 'inhaled', label: 'Inhaled' },
+  { value: "IV", label: "IV" },
+  { value: "IM", label: "IM" },
+  { value: "oral", label: "Oral" },
+  { value: "intranasal", label: "Intranasal" },
+  { value: "inhaled", label: "Inhaled" },
 ];
 
 export interface DraftInterventionItemState {
@@ -65,21 +66,23 @@ function formatHumanDate(iso: string): string {
       d.getFullYear() === today.getFullYear() &&
       d.getMonth() === today.getMonth() &&
       d.getDate() === today.getDate();
-    return isToday ? 'Today' : d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+    return isToday
+      ? "Today"
+      : d.toLocaleDateString([], { month: "short", day: "numeric" });
   } catch {
-    return 'Today';
+    return "Today";
   }
 }
 
 function toTimeInputValue(iso: string): string {
   try {
     const d = new Date(iso);
-    if (isNaN(d.getTime())) return '12:00';
-    const hh = String(d.getHours()).padStart(2, '0');
-    const mm = String(d.getMinutes()).padStart(2, '0');
+    if (isNaN(d.getTime())) return "12:00";
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
     return `${hh}:${mm}`;
   } catch {
-    return '12:00';
+    return "12:00";
   }
 }
 
@@ -124,7 +127,7 @@ const InterventionItemFields: React.FC<InterventionItemFieldsProps> = ({
       : null;
 
   const handleTimeInputChange = (timeStr: string) => {
-    const parts = timeStr.split(':');
+    const parts = timeStr.split(":");
     if (parts.length !== 2) return;
     const hours = parseInt(parts[0], 10);
     const minutes = parseInt(parts[1], 10);
@@ -678,6 +681,45 @@ export const DraftClinicalNoteCard: React.FC<DraftClinicalNoteCardProps> = ({
     !hasUnacknowledgedWarning &&
     !isSealing;
 
+  const handleConfirmAndSend = async () => {
+    for (const item of items) {
+      try {
+        const parsedDose = item.dose.trim() ? Number.parseFloat(item.dose) : null;
+        const administeredAt = item.administeredTime
+          ? new Date(item.administeredTime).getTime()
+          : Number.NaN;
+        const givenAtSec = Number.isFinite(administeredAt)
+          ? Math.floor(administeredAt / 1000)
+          : null;
+        const sent = await sendTier1Packet({
+          unitId: 'MEDIC-04 · ALS',
+          patientId: 'P01',
+          priority: item.safetyWarnings.some((warning) =>
+            warning.includes('CRITICAL HIGH-RISK')
+          )
+            ? 'CRITICAL'
+            : 'URGENT',
+          medName: item.treatment.trim(),
+          doseVal:
+            parsedDose !== null && Number.isFinite(parsedDose) ? parsedDose : null,
+          unit: item.unit ?? '',
+          route: item.route && item.route !== 'N/A' ? item.route : '',
+          indication: item.reason ?? '',
+          givenAtSec,
+        });
+        console.log(
+          'Encrypted Tier 1 Packet:',
+          sent.base64,
+          `(${sent.bytes} bytes)`
+        );
+      } catch (err) {
+        console.error('Tier 1 encryption failed:', err);
+      }
+    }
+
+    onConfirmEntry();
+  };
+
   const cardRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
@@ -878,7 +920,7 @@ export const DraftClinicalNoteCard: React.FC<DraftClinicalNoteCardProps> = ({
                   </mark>
                 );
               }
-              if (token.tag === 'DRUG') {
+              if (token.tag === "DRUG") {
                 return (
                   <mark
                     key={idx}
@@ -888,7 +930,7 @@ export const DraftClinicalNoteCard: React.FC<DraftClinicalNoteCardProps> = ({
                   </mark>
                 );
               }
-              if (token.tag === 'DOSE') {
+              if (token.tag === "DOSE") {
                 return (
                   <mark
                     key={idx}
@@ -898,7 +940,7 @@ export const DraftClinicalNoteCard: React.FC<DraftClinicalNoteCardProps> = ({
                   </mark>
                 );
               }
-              if (token.tag === 'ROUTE') {
+              if (token.tag === "ROUTE") {
                 return (
                   <mark
                     key={idx}
@@ -908,7 +950,7 @@ export const DraftClinicalNoteCard: React.FC<DraftClinicalNoteCardProps> = ({
                   </mark>
                 );
               }
-              if (token.tag === 'REASON') {
+              if (token.tag === "REASON") {
                 return (
                   <mark
                     key={idx}
@@ -918,7 +960,7 @@ export const DraftClinicalNoteCard: React.FC<DraftClinicalNoteCardProps> = ({
                   </mark>
                 );
               }
-              if (token.tag === 'TIME') {
+              if (token.tag === "TIME") {
                 return (
                   <mark
                     key={idx}
@@ -1502,12 +1544,12 @@ export const DraftClinicalNoteCard: React.FC<DraftClinicalNoteCardProps> = ({
 
         <button
           id="btn-confirm-medication"
-          onClick={onConfirmEntry}
+          onClick={handleConfirmAndSend}
           disabled={!canConfirm}
           className={`min-h-[50px] px-6 py-3 rounded-2xl font-bold text-sm uppercase tracking-wider transition-all duration-200 flex items-center justify-center gap-2 w-full sm:w-auto ${
             canConfirm
-              ? 'bg-gradient-to-r from-teal-700 to-teal-600 hover:from-teal-600 hover:to-emerald-600 text-white shadow-lg shadow-teal-900/20 ring-4 ring-teal-500/15 cursor-pointer active:scale-[0.98]'
-              : 'bg-slate-200/80 text-slate-400 cursor-not-allowed border border-slate-300/70 shadow-none'
+              ? "bg-gradient-to-r from-teal-700 to-teal-600 hover:from-teal-600 hover:to-emerald-600 text-white shadow-lg shadow-teal-900/20 ring-4 ring-teal-500/15 cursor-pointer active:scale-[0.98]"
+              : "bg-slate-200/80 text-slate-400 cursor-not-allowed border border-slate-300/70 shadow-none"
           }`}
         >
           <ShieldCheck className="w-5 h-5" />

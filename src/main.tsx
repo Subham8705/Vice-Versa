@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Loader2 } from 'lucide-react';
@@ -57,11 +58,27 @@ function AuthGate() {
 
   return <App />;
 }
+=======
+import { StrictMode } from "react";
+import { createRoot } from "react-dom/client";
+import "./index.css";
+import App from "./App.tsx";
+import { ensureBrandDbSeeded } from "./codebook/brandDb";
+>>>>>>> origin/codebook
 
-createRoot(document.getElementById('root')!).render(
+ensureBrandDbSeeded().catch((err) => {
+  console.error("Failed to seed offline brand index:", err);
+});
+
+createRoot(document.getElementById("root")!).render(
   <StrictMode>
+<<<<<<< HEAD
     <AuthProvider>
       <AuthGate />
     </AuthProvider>
   </StrictMode>
+=======
+    <App />
+  </StrictMode>,
+>>>>>>> origin/codebook
 );
